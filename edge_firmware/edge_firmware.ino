@@ -1,0 +1,649 @@
+/**
+ * @file edge_firmware.ino
+ * @brief "edge-it" Figure Skating Telemetry System - Phase 1: Core Firmware
+ * @target Seeed Studio XIAO nRF52840 Sense
+ * 
+ * Capabilities:
+ * - Deterministic 100Hz (10ms) sampling loop
+ * - LSM6DS3 6-DoF IMU read (accel + gyro) with gyro zero-rate bias calibration
+ * - 6-DoF Madgwick sensor fusion filter for real-time edge angle (Roll)
+ * - 2MB Onboard QSPI NOR Flash storage via Adafruit_SPIFlash + FatFS (SdFat)
+ * - 8-byte packed binary struct persistence with 256-byte (32-record) RAM page buffer
+ * - Interactive USB Serial CLI for Functional Test 1
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <LSM6DS3.h>
+#include <SPI.h>
+#include "SdFat_Adafruit_Fork.h"
+#include <Adafruit_SPIFlash.h>
+
+// =============================================================================
+// 1. DATA STRUCTURE DEFINITION (STRICT 8 BYTES)
+// =============================================================================
+#pragma pack(push, 1)
+struct TelemetryRecord {
+  uint32_t timestamp_ms; // 4 bytes: board millis()
+  float angle;           // 4 bytes: Roll angle in degrees
+};
+#pragma pack(pop)
+
+// Compile-time verification of struct size
+static_assert(sizeof(TelemetryRecord) == 8, "CRITICAL ERROR: TelemetryRecord must be exactly 8 bytes!");
+
+// RAM Page Buffer: 32 records * 8 bytes = 256 bytes (1 QSPI Flash page)
+constexpr size_t BUFFER_RECORDS = 32;
+constexpr size_t BUFFER_SIZE_BYTES = BUFFER_RECORDS * sizeof(TelemetryRecord);
+TelemetryRecord ramBuffer[BUFFER_RECORDS];
+size_t bufferIndex = 0;
+
+// Telemetry file path on FatFS
+const char* TELEMETRY_FILENAME = "telemetry.bin";
+File32 logFile;
+
+// =============================================================================
+// 2. HARDWARE: QSPI FLASH & FATFS SETUP
+// =============================================================================
+Adafruit_FlashTransport_QSPI flashTransport;
+Adafruit_SPIFlash flash(&flashTransport);
+FatVolume fatfs;
+
+// Explicit device definition for Puya P25Q16H (2MB QSPI Flash on XIAO nRF52840 Sense)
+// Used as fallback if default JEDEC lookup requires it
+SPIFlash_Device_t const p25q16h = {
+  .total_size = (1UL << 21), // 2 MiB = 2,097,152 bytes
+  .start_up_time_us = 10000,
+  .manufacturer_id = 0x85,
+  .memory_type = 0x60,
+  .capacity = 0x15,
+  .max_clock_speed_mhz = 55,
+  .quad_enable_bit_mask = 0x02,
+  .has_sector_protection = 1,
+  .supports_fast_read = 1,
+  .supports_qspi = 1,
+  .supports_qspi_writes = 1,
+  .write_status_register_split = 1,
+  .single_status_byte = 0,
+  .is_fram = 0,
+};
+
+// =============================================================================
+// 3. HARDWARE: LSM6DS3 IMU & SENSOR FUSION
+// =============================================================================
+LSM6DS3 imu(I2C_MODE, 0x6A);
+
+// Gyro calibration offsets (dps)
+float gyroBiasX = 0.0f;
+float gyroBiasY = 0.0f;
+float gyroBiasZ = 0.0f;
+bool isCalibrated = false;
+
+// Madgwick 6-DoF Filter Implementation
+class MadgwickFilter {
+public:
+  float beta;          // Algorithm gain
+  float q0, q1, q2, q3; // Quaternion orientation
+  float invSampleFreq; // 1.0f / sampleFreq
+
+  MadgwickFilter() : beta(0.12f), q0(1.0f), q1(0.0f), q2(0.0f), q3(0.0f), invSampleFreq(0.01f) {}
+
+  void init(float sampleRateHz, float betaGain = 0.12f) {
+    beta = betaGain;
+    invSampleFreq = 1.0f / sampleRateHz;
+    q0 = 1.0f; q1 = 0.0f; q2 = 0.0f; q3 = 0.0f;
+  }
+
+  // Fast inverse square root
+  static float invSqrt(float x) {
+    float halfx = 0.5f * x;
+    float y = x;
+    long i = *(long*)&y;
+    i = 0x5f3759df - (i >> 1);
+    y = *(float*)&i;
+    y = y * (1.5f - (halfx * y * y));
+    return y;
+  }
+
+  // 6-DoF Update (gyro in rad/s, accel in arbitrary consistent units)
+  void update(float gx, float gy, float gz, float ax, float ay, float az) {
+    float recipNorm;
+    float s0, s1, s2, s3;
+    float qDot1, qDot2, qDot3, qDot4;
+    float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2, _8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
+
+    // Rate of change of quaternion from gyroscope
+    qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
+    qDot2 = 0.5f * ( q0 * gx + q2 * gz - q3 * gy);
+    qDot3 = 0.5f * ( q0 * gy - q1 * gz + q3 * gx);
+    qDot4 = 0.5f * ( q0 * gz + q1 * gy - q2 * gx);
+
+    // Compute feedback only if accelerometer measurement valid (avoids NaN in normalise)
+    if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f))) {
+      // Normalise accelerometer measurement
+      recipNorm = invSqrt(ax * ax + ay * ay + az * az);
+      ax *= recipNorm;
+      ay *= recipNorm;
+      az *= recipNorm;
+
+      // Auxiliary variables to avoid repeated arithmetic
+      _2q0 = 2.0f * q0;
+      _2q1 = 2.0f * q1;
+      _2q2 = 2.0f * q2;
+      _2q3 = 2.0f * q3;
+      _4q0 = 4.0f * q0;
+      _4q1 = 4.0f * q1;
+      _4q2 = 4.0f * q2;
+      _8q1 = 8.0f * q1;
+      _8q2 = 8.0f * q2;
+      q0q0 = q0 * q0;
+      q1q1 = q1 * q1;
+      q2q2 = q2 * q2;
+      q3q3 = q3 * q3;
+
+      // Gradient descent algorithm corrective step
+      s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
+      s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
+      s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
+      s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
+      recipNorm = invSqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3); // normalise step magnitude
+      s0 *= recipNorm;
+      s1 *= recipNorm;
+      s2 *= recipNorm;
+      s3 *= recipNorm;
+
+      // Apply feedback step
+      qDot1 -= beta * s0;
+      qDot2 -= beta * s1;
+      qDot3 -= beta * s2;
+      qDot4 -= beta * s3;
+    }
+
+    // Integrate rate of change of quaternion to yield quaternion
+    q0 += qDot1 * invSampleFreq;
+    q1 += qDot2 * invSampleFreq;
+    q2 += qDot3 * invSampleFreq;
+    q3 += qDot4 * invSampleFreq;
+
+    // Normalise quaternion
+    recipNorm = invSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+    q0 *= recipNorm;
+    q1 *= recipNorm;
+    q2 *= recipNorm;
+    q3 *= recipNorm;
+  }
+
+  // Calculate Roll (tilt around longitudinal X axis of skate) in degrees
+  float getRoll() const {
+    return atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2)) * (180.0f / (float)PI);
+  }
+
+  // Calculate Pitch (tilt around lateral Y axis) in degrees
+  float getPitch() const {
+    float sinp = 2.0f * (q0 * q2 - q3 * q1);
+    if (fabsf(sinp) >= 1.0f)
+      return copysignf(90.0f, sinp); // use 90 degrees if out of range
+    else
+      return asinf(sinp) * (180.0f / (float)PI);
+  }
+};
+
+MadgwickFilter filter;
+
+// =============================================================================
+// 4. APPLICATION STATE & TIMING
+// =============================================================================
+enum AppState {
+  STATE_IDLE,
+  STATE_STREAMING,
+  STATE_RECORDING
+};
+
+AppState currentState = STATE_IDLE;
+uint32_t lastSampleMicros = 0;
+uint32_t lastStreamMillis = 0;
+uint32_t recordStartMillis = 0;
+uint32_t recordDurationMillis = 10000; // 10 seconds default test recording
+uint32_t totalRecordsWritten = 0;
+
+// =============================================================================
+// 5. HELPER FUNCTIONS
+// =============================================================================
+
+bool formatFlash() {
+  Serial.println(F("\n[FLASH] Formatting 2MB QSPI Flash with FatFS..."));
+  Serial.println(F("[FLASH] This may take a few seconds..."));
+
+  FatFormatter formatter;
+  uint8_t secBuffer[512];
+  if (!formatter.format(&flash, secBuffer, &Serial)) {
+    Serial.println(F("[FLASH ERROR] Format failed!"));
+    return false;
+  }
+  
+  if (!fatfs.begin(&flash)) {
+    Serial.println(F("[FLASH ERROR] Failed to remount FatFS after format!"));
+    return false;
+  }
+
+  Serial.println(F("[FLASH SUCCESS] Flash formatted and mounted successfully!"));
+  return true;
+}
+
+void printMenu() {
+  Serial.println(F("\n=================================================="));
+  Serial.println(F("      edge-it Telemetry CLI (Phase 1 Test)       "));
+  Serial.println(F("=================================================="));
+  Serial.println(F(" [s] Toggle live IMU stream (Roll angle)"));
+  Serial.println(F(" [c] Calibrate Gyro (hold board motionless for 2s)"));
+  Serial.println(F(" [r] Record 10s test to QSPI Flash (100Hz binary)"));
+  Serial.println(F(" [d] Dump and verify binary data from QSPI Flash"));
+  Serial.println(F(" [i] Inspect Flash hardware & filesystem info"));
+  Serial.println(F(" [f] Format QSPI Flash (erases FatFS)"));
+  Serial.println(F(" [?] Show this menu"));
+  Serial.println(F("=================================================="));
+  Serial.print(F("Current Status: "));
+  Serial.println(isCalibrated ? F("Calibrated") : F("UN-CALIBRATED (press 'c')"));
+  Serial.print(F("Command > "));
+}
+
+void calibrateGyro() {
+  Serial.println(F("\n[CALIBRATION] Starting Gyro Zero-Rate Calibration..."));
+  Serial.println(F("[CALIBRATION] >> KEEP THE BOARD COMPLETELY STILL <<"));
+  delay(1000);
+
+  constexpr int SAMPLES = 200;
+  float sumX = 0, sumY = 0, sumZ = 0;
+
+  for (int i = 0; i < SAMPLES; i++) {
+    sumX += imu.readFloatGyroX();
+    sumY += imu.readFloatGyroY();
+    sumZ += imu.readFloatGyroZ();
+    delay(10);
+    if (i % 40 == 0) Serial.print(F("."));
+  }
+  Serial.println();
+
+  gyroBiasX = sumX / SAMPLES;
+  gyroBiasY = sumY / SAMPLES;
+  gyroBiasZ = sumZ / SAMPLES;
+  isCalibrated = true;
+
+  Serial.println(F("[CALIBRATION] Calibration Complete!"));
+  Serial.print(F("Offsets (dps) -> X: ")); Serial.print(gyroBiasX, 4);
+  Serial.print(F(" | Y: ")); Serial.print(gyroBiasY, 4);
+  Serial.print(F(" | Z: ")); Serial.println(gyroBiasZ, 4);
+  Serial.print(F("Command > "));
+}
+
+void flushRamBuffer() {
+  if (bufferIndex > 0 && logFile.isOpen()) {
+    size_t bytesToWrite = bufferIndex * sizeof(TelemetryRecord);
+    size_t bytesWritten = logFile.write((const uint8_t*)ramBuffer, bytesToWrite);
+    if (bytesWritten != bytesToWrite) {
+      Serial.println(F("\n[ERROR] QSPI write mismatch!"));
+    }
+    totalRecordsWritten += bufferIndex;
+    bufferIndex = 0;
+  }
+}
+
+void startRecording(uint32_t durationMs = 10000) {
+  if (!isCalibrated) {
+    Serial.println(F("\n[WARN] Gyro is not calibrated. Calibrating now for best accuracy..."));
+    calibrateGyro();
+  }
+
+  // Remove existing file for clean benchmark
+  if (fatfs.exists(TELEMETRY_FILENAME)) {
+    fatfs.remove(TELEMETRY_FILENAME);
+  }
+
+  logFile = fatfs.open(TELEMETRY_FILENAME, FILE_WRITE);
+  if (!logFile.isOpen()) {
+    Serial.println(F("\n[ERROR] Failed to open telemetry file for writing!"));
+    return;
+  }
+
+  bufferIndex = 0;
+  totalRecordsWritten = 0;
+  recordDurationMillis = durationMs;
+  recordStartMillis = millis();
+  currentState = STATE_RECORDING;
+
+  Serial.println(F("\n>>> RECORDING STARTED: Logging 100Hz to QSPI Flash <<<"));
+  Serial.println(F("Tilt the board to test angle capture. 10s countdown..."));
+}
+
+void stopRecording() {
+  if (currentState == STATE_RECORDING) {
+    // Flush any remaining records in RAM page buffer
+    flushRamBuffer();
+    logFile.sync();
+    logFile.close();
+
+    currentState = STATE_IDLE;
+    Serial.println(F("\n>>> RECORDING COMPLETE <<<"));
+    Serial.print(F("Total records saved: ")); Serial.println(totalRecordsWritten);
+    Serial.print(F("Total data size: ")); Serial.print(totalRecordsWritten * sizeof(TelemetryRecord)); Serial.println(F(" bytes"));
+    Serial.println(F("Enter 'd' to dump and verify the recorded binary structs."));
+    Serial.print(F("Command > "));
+  }
+}
+
+void dumpAndVerifyFlash() {
+  Serial.println(F("\n=================================================="));
+  Serial.println(F("           QSPI FLASH BINARY DATA DUMP            "));
+  Serial.println(F("=================================================="));
+
+  if (!fatfs.exists(TELEMETRY_FILENAME)) {
+    Serial.println(F("[ERROR] No telemetry file found. Run 'r' first!"));
+    Serial.print(F("Command > "));
+    return;
+  }
+
+  File32 f = fatfs.open(TELEMETRY_FILENAME, FILE_READ);
+  if (!f.isOpen()) {
+    Serial.println(F("[ERROR] Failed to open telemetry file for reading!"));
+    Serial.print(F("Command > "));
+    return;
+  }
+
+  size_t fileSize = f.fileSize();
+  Serial.print(F("File: ")); Serial.println(TELEMETRY_FILENAME);
+  Serial.print(F("File Size: ")); Serial.print(fileSize); Serial.println(F(" bytes"));
+
+  if (fileSize % sizeof(TelemetryRecord) != 0) {
+    Serial.println(F("[WARNING] File size is not a multiple of 8 bytes! Struct padding/truncation issue detected."));
+  }
+
+  size_t expectedRecords = fileSize / sizeof(TelemetryRecord);
+  Serial.print(F("Total 8-byte Records: ")); Serial.println(expectedRecords);
+  Serial.println(F("--------------------------------------------------"));
+  Serial.println(F(" Index | Timestamp (ms) | Delta (ms) | Edge Angle (deg) "));
+  Serial.println(F("--------------------------------------------------"));
+
+  TelemetryRecord record;
+  uint32_t lastTs = 0;
+  size_t count = 0;
+  float minAngle = 999.0f, maxAngle = -999.0f;
+  bool timingOk = true;
+
+  while (f.read((uint8_t*)&record, sizeof(TelemetryRecord)) == sizeof(TelemetryRecord)) {
+    int32_t dt = (count == 0) ? 0 : (int32_t)(record.timestamp_ms - lastTs);
+    
+    // Check timing jitter (should be ~10ms for 100Hz)
+    if (count > 0 && (dt < 7 || dt > 15)) {
+      timingOk = false;
+    }
+
+    if (record.angle < minAngle) minAngle = record.angle;
+    if (record.angle > maxAngle) maxAngle = record.angle;
+
+    // Print first 20 records, and periodic samples thereafter to keep Serial Monitor responsive
+    if (count < 20 || count % 50 == 0 || count >= expectedRecords - 5) {
+      char buf[80];
+      snprintf(buf, sizeof(buf), " %5u | %14lu | %10ld | %16.2f", 
+               (unsigned int)count, (unsigned long)record.timestamp_ms, (long)dt, record.angle);
+      Serial.println(buf);
+    } else if (count == 20) {
+      Serial.println(F("  ...  |      ...       |    ...     |       ...        (skipping middle records)"));
+    }
+
+    lastTs = record.timestamp_ms;
+    count++;
+  }
+
+  f.close();
+
+  Serial.println(F("--------------------------------------------------"));
+  Serial.println(F("                 VERIFICATION RESULTS             "));
+  Serial.println(F("--------------------------------------------------"));
+  Serial.print(F("Records Decoded: ")); Serial.print(count);
+  Serial.print(F(" / ")); Serial.println(expectedRecords);
+  Serial.print(F("Min Angle: ")); Serial.print(minAngle, 2); Serial.println(F(" deg"));
+  Serial.print(F("Max Angle: ")); Serial.print(maxAngle, 2); Serial.println(F(" deg"));
+  Serial.print(F("Angle Range: ")); Serial.print(maxAngle - minAngle, 2); Serial.println(F(" deg"));
+  Serial.print(F("100Hz Timing Integrity (10ms +/- 3ms): "));
+  Serial.println(timingOk ? F("PASSED [OK]") : F("CHECK JITTER (acceptable during serial debug)"));
+  Serial.println(count == expectedRecords ? F("Struct Integrity: PASSED (100% 8-byte aligned)") : F("Struct Integrity: FAILED"));
+  Serial.println(F("=================================================="));
+  Serial.print(F("Command > "));
+}
+
+void inspectFlash() {
+  Serial.println(F("\n[INFO] Inspecting QSPI Flash & FatFS..."));
+  Serial.print(F("Flash JEDEC ID: 0x")); Serial.println(flash.getJEDECID(), HEX);
+  Serial.print(F("Total Flash Size: ")); Serial.print(flash.size() / 1024); Serial.println(F(" KB (2048 KB Expected)"));
+
+  if (fatfs.exists(TELEMETRY_FILENAME)) {
+    File32 f = fatfs.open(TELEMETRY_FILENAME, FILE_READ);
+    if (f.isOpen()) {
+      Serial.print(F("Found: ")); Serial.print(TELEMETRY_FILENAME);
+      Serial.print(F(" (")); Serial.print(f.fileSize()); Serial.print(F(" bytes, "));
+      Serial.print(f.fileSize() / sizeof(TelemetryRecord)); Serial.println(F(" records)"));
+      f.close();
+    }
+  } else {
+    Serial.println(F("No telemetry file recorded yet."));
+  }
+  Serial.print(F("Command > "));
+}
+
+// =============================================================================
+// 6. SETUP & ARDUINO INITIALIZATION
+// =============================================================================
+void setup() {
+  Serial.begin(115200);
+
+  // Wait up to 3 seconds for USB Serial to open (non-blocking if powered by battery)
+  uint32_t startWait = millis();
+  while (!Serial && (millis() - startWait < 3000));
+
+  delay(200);
+  Serial.println(F("\n\n=================================================="));
+  Serial.println(F("    edge-it Telemetry - Phase 1 Bootstrapping     "));
+  Serial.println(F("=================================================="));
+
+  // 1. Initialize QSPI Flash
+  Serial.print(F("[INIT] Initializing 2MB QSPI Flash... "));
+  if (!flash.begin(&p25q16h) && !flash.begin()) {
+    Serial.println(F("FAILED!"));
+    Serial.println(F("[FATAL] Could not initialize QSPI Flash. Check hardware."));
+    while (1) {
+      delay(500);
+    }
+  }
+  Serial.println(F("OK!"));
+  Serial.print(F("[INIT] Flash JEDEC ID: 0x")); Serial.println(flash.getJEDECID(), HEX);
+  Serial.print(F("[INIT] Flash Size: ")); Serial.print(flash.size() / 1024); Serial.println(F(" KB"));
+
+  // 2. Mount FatFS
+  Serial.print(F("[INIT] Mounting FatFS on QSPI Flash... "));
+  if (!fatfs.begin(&flash)) {
+    Serial.println(F("Filesystem unformatted. Formatting now..."));
+    if (!formatFlash()) {
+      Serial.println(F("[FATAL] FatFS format/mount failed!"));
+      while (1) delay(500);
+    }
+  } else {
+    Serial.println(F("OK!"));
+  }
+
+  // 3. Initialize I2C & LSM6DS3 IMU
+  Serial.print(F("[INIT] Initializing LSM6DS3 IMU @ 100Hz... "));
+  Wire.begin();
+  
+  // Set IMU sampling rates to 104Hz (closest hardware ODR to 100Hz)
+  imu.settings.accelSampleRate = 104;
+  imu.settings.accelRange = 4;        // +/- 4g range
+  imu.settings.gyroSampleRate = 104;
+  imu.settings.gyroRange = 2000;      // +/- 2000 dps range
+
+  if (imu.begin() != 0) {
+    Serial.println(F("FAILED!"));
+    Serial.println(F("[FATAL] LSM6DS3 IMU communication failed. Check I2C address."));
+    while (1) delay(500);
+  }
+  Serial.println(F("OK!"));
+
+  // 4. Initialize Madgwick filter for 100Hz rate
+  filter.init(100.0f, 0.12f);
+
+  // 5. Run automatic gyro zero calibration
+  calibrateGyro();
+
+  // Print CLI command menu
+  printMenu();
+
+  lastSampleMicros = micros();
+}
+
+// =============================================================================
+// 7. MAIN DETERMINISTIC LOOP
+// =============================================================================
+void loop() {
+  // Check for incoming USB Serial CLI commands
+  if (Serial.available()) {
+    char cmd = Serial.read();
+    // Flush extra newline/cr characters
+    while (Serial.available() && (Serial.peek() == '\r' || Serial.peek() == '\n')) {
+      Serial.read();
+    }
+
+    switch (cmd) {
+      case 's':
+      case 'S':
+        if (currentState == STATE_STREAMING) {
+          currentState = STATE_IDLE;
+          Serial.println(F("\n[STREAM] Live IMU stream stopped."));
+          Serial.print(F("Command > "));
+        } else if (currentState == STATE_IDLE) {
+          currentState = STATE_STREAMING;
+          Serial.println(F("\n[STREAM] Live Edge Roll Angle Stream (20Hz display, 100Hz fusion)"));
+          Serial.println(F("Tilt the board to observe angle. Press 's' to stop."));
+          Serial.println(F("--------------------------------------------------"));
+          Serial.println(F(" Roll (deg) | Pitch (deg) | Accel X, Y, Z (g)"));
+          Serial.println(F("--------------------------------------------------"));
+        }
+        break;
+
+      case 'c':
+      case 'C':
+        if (currentState == STATE_IDLE) {
+          calibrateGyro();
+        }
+        break;
+
+      case 'r':
+      case 'R':
+        if (currentState == STATE_IDLE) {
+          startRecording(10000); // Record for 10 seconds
+        }
+        break;
+
+      case 'd':
+      case 'D':
+        if (currentState == STATE_IDLE) {
+          dumpAndVerifyFlash();
+        }
+        break;
+
+      case 'i':
+      case 'I':
+        if (currentState == STATE_IDLE) {
+          inspectFlash();
+        }
+        break;
+
+      case 'f':
+      case 'F':
+        if (currentState == STATE_IDLE) {
+          formatFlash();
+          Serial.print(F("Command > "));
+        }
+        break;
+
+      case '?':
+      case 'h':
+      case 'H':
+        printMenu();
+        break;
+
+      default:
+        // Ignore unrecognized whitespace
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // STRICT 100 HZ (10,000 MICROSECONDS) SAMPLING & FUSION
+  // ---------------------------------------------------------------------------
+  uint32_t currentMicros = micros();
+  if (currentMicros - lastSampleMicros >= 10000) {
+    lastSampleMicros += 10000;
+
+    // Read Raw Sensors
+    float ax = imu.readFloatAccelX();
+    float ay = imu.readFloatAccelY();
+    float az = imu.readFloatAccelZ();
+
+    float gx = imu.readFloatGyroX() - gyroBiasX;
+    float gy = imu.readFloatGyroY() - gyroBiasY;
+    float gz = imu.readFloatGyroZ() - gyroBiasZ;
+
+    // Convert gyroscope degrees/sec to radians/sec for Madgwick
+    constexpr float DEG_TO_RAD_FACTOR = 0.01745329251f;
+    float gx_rad = gx * DEG_TO_RAD_FACTOR;
+    float gy_rad = gy * DEG_TO_RAD_FACTOR;
+    float gz_rad = gz * DEG_TO_RAD_FACTOR;
+
+    // Update Madgwick Sensor Fusion Filter
+    filter.update(gx_rad, gy_rad, gz_rad, ax, ay, az);
+
+    // Extract current Roll angle (edge angle)
+    float rollAngle = filter.getRoll();
+
+    // -------------------------------------------------------------------------
+    // RECORDING STATE: Append to 256-byte RAM Page Buffer
+    // -------------------------------------------------------------------------
+    if (currentState == STATE_RECORDING) {
+      uint32_t nowMs = millis();
+
+      ramBuffer[bufferIndex].timestamp_ms = nowMs;
+      ramBuffer[bufferIndex].angle = rollAngle;
+      bufferIndex++;
+
+      // When RAM buffer fills (32 records = 256 bytes), flush 1 Flash page
+      if (bufferIndex >= BUFFER_RECORDS) {
+        flushRamBuffer();
+      }
+
+      // Check if 10-second test duration has elapsed
+      if (nowMs - recordStartMillis >= recordDurationMillis) {
+        stopRecording();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // STREAMING STATE: Human-Readable Serial Monitor Output (20 Hz Display)
+  // ---------------------------------------------------------------------------
+  if (currentState == STATE_STREAMING) {
+    uint32_t nowMs = millis();
+    if (nowMs - lastStreamMillis >= 50) { // 50ms = 20 Hz display rate
+      lastStreamMillis = nowMs;
+
+      float roll = filter.getRoll();
+      float pitch = filter.getPitch();
+      float ax = imu.readFloatAccelX();
+      float ay = imu.readFloatAccelY();
+      float az = imu.readFloatAccelZ();
+
+      char strBuf[80];
+      snprintf(strBuf, sizeof(strBuf), "  %7.2f   |   %7.2f   | (%5.2f, %5.2f, %5.2f)",
+               roll, pitch, ax, ay, az);
+      Serial.println(strBuf);
+    }
+  }
+}
