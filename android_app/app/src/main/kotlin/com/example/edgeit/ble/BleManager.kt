@@ -84,6 +84,7 @@ class BleManager(private val context: Context) {
 
     // For RTT calculation
     private var pingSendTimeMs: Long = 0
+    private var startSendTimeMs: Long = 0
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
 
@@ -399,6 +400,14 @@ class BleManager(private val context: Context) {
             }
             text.startsWith("ACK_START") -> {
                 isSessionActive = true
+                val skateMillis = text.substringAfter("ACK_START").trim().toLongOrNull()
+                val rtt = receiveTimeMs - startSendTimeMs
+                if (skateMillis != null && skateMillis > 0 && startSendTimeMs > 0) {
+                    val offset = receiveTimeMs - (skateMillis + rtt / 2)
+                    _lastRttMs.value = rtt
+                    _clockOffsetMs.value = offset
+                    addLog("[SYNC AT START] RTT=${rtt}ms, Clock Offset=${offset}ms (Skate: ${skateMillis}ms)")
+                }
                 addLog("[EVENT] ACK_START received! Triggering camera instantly...")
                 CoroutineScope(Dispatchers.Main).launch {
                     onAckStartReceived?.invoke()
@@ -486,6 +495,7 @@ class BleManager(private val context: Context) {
     }
 
     fun sendStart() {
+        startSendTimeMs = System.currentTimeMillis()
         sendCommand("START")
     }
 

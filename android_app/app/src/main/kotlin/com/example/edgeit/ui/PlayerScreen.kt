@@ -74,9 +74,12 @@ fun PlayerScreen(
 
     var skateSide by remember { mutableStateOf(initialSkateSide) }
     var tareOffset by remember { mutableFloatStateOf(0f) }
+    var manualOffsetMs by remember { mutableLongStateOf(0L) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     // Export state
     var showExportDialog by remember { mutableStateOf(false) }
+    var selectedExportFps by remember { mutableIntStateOf(60) }
     var isExportingVideo by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
 
@@ -100,9 +103,10 @@ fun PlayerScreen(
         }
     }
 
-    // Telemetry lookup at current frame
-    val currentPoint = remember(currentVideoMs) {
-        session.getPointAt(currentVideoMs)
+    // Telemetry lookup at current frame with manual sync offset applied
+    val adjustedVideoMs = currentVideoMs + manualOffsetMs
+    val currentPoint = remember(adjustedVideoMs) {
+        session.getPointAt(adjustedVideoMs)
     }
     val rawAngle = currentPoint?.angleDeg ?: 0f
     val netAngle = rawAngle - tareOffset
@@ -125,7 +129,7 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 2. Top Header Bar (Close, Title, Skate Selector, Export)
+        // 2. Top Header Bar (Close, Sync Status, Settings, Export)
         AnimatedVisibility(
             visible = isHudVisible,
             modifier = Modifier.align(Alignment.TopCenter)
@@ -134,7 +138,7 @@ fun PlayerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -142,71 +146,54 @@ fun PlayerScreen(
                 Button(
                     onClick = onClose,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC212121)),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(30.dp)
+                    modifier = Modifier.height(32.dp)
                 ) {
-                    Text("Back", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text("← Back", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
 
-                // Skate Side Selector (Right vs Left)
-                Row(
+                // Centered Sync Status Chip
+                Box(
                     modifier = Modifier
-                        .background(Color(0xCC212121), RoundedCornerShape(14.dp))
-                        .padding(2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .background(
-                                if (skateSide == SkateSide.RIGHT) Color(0xFF1E88E5) else Color.Transparent,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { skateSide = SkateSide.RIGHT }
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Text("Right", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .background(
-                                if (skateSide == SkateSide.LEFT) Color(0xFF1E88E5) else Color.Transparent,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { skateSide = SkateSide.LEFT }
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Text("Left", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    }
-                }
-
-                // Tare / Zero Button
-                Button(
-                    onClick = { tareOffset = rawAngle },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC00897B)),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(30.dp)
+                        .background(Color(0xCC212121), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (tareOffset != 0f) "0° (${String.format(Locale.US, "%.1f", tareOffset)})" else "Tare 0°",
-                        color = Color.White,
-                        fontSize = 10.sp,
+                        text = if (manualOffsetMs != 0L) "Sync: ${if (manualOffsetMs > 0) "+" else ""}${manualOffsetMs}ms" else "Synced (0ms)",
+                        color = if (manualOffsetMs != 0L) Color(0xFFFFD54F) else Color(0xFF81C784),
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         softWrap = false
                     )
                 }
 
-                // Export Button
-                Button(
-                    onClick = { showExportDialog = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(30.dp)
-                ) {
-                    Text("Export 📤", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Settings ⚙️ Button
+                    Button(
+                        onClick = { showSettingsDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC212121)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("⚙️", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    // Export Button
+                    Button(
+                        onClick = { showExportDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Export 📤", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
@@ -305,7 +292,7 @@ fun PlayerScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     RollingCurveSparkline(
                         session = session,
-                        currentVideoMs = currentVideoMs,
+                        currentVideoMs = adjustedVideoMs,
                         tareOffset = tareOffset,
                         modifier = Modifier.size(160.dp, 45.dp)
                     )
@@ -420,7 +407,184 @@ fun PlayerScreen(
             }
         }
 
-        // 6. Export Options Dialog
+        // 6. Settings Modal Dialog
+        if (showSettingsDialog) {
+            var offsetInputText by remember { mutableStateOf(manualOffsetMs.toString()) }
+
+            AlertDialog(
+                onDismissRequest = { showSettingsDialog = false },
+                title = {
+                    Text(
+                        text = "⚙️ Review & Sync Settings",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        color = Color.White
+                    )
+                },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // 1. Skate Foot Selection
+                        Text("Skate Blade Foot", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF90CAF9))
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF262626), RoundedCornerShape(8.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(
+                                        if (skateSide == SkateSide.RIGHT) Color(0xFF1E88E5) else Color.Transparent,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { skateSide = SkateSide.RIGHT }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Right Skate ⛸️", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(
+                                        if (skateSide == SkateSide.LEFT) Color(0xFF1E88E5) else Color.Transparent,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { skateSide = SkateSide.LEFT }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Left Skate ⛸️", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 2. Tare / Zero Calibration
+                        Text("Blade Tare / Zero Calibration", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF80CBC4))
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Tare: ${String.format(Locale.US, "%.1f°", tareOffset)}",
+                                fontSize = 12.sp,
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Row {
+                                Button(
+                                    onClick = { tareOffset = rawAngle },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text("Tare Here (${String.format(Locale.US, "%.1f°", rawAngle)})", fontSize = 11.sp, color = Color.White)
+                                }
+                                if (tareOffset != 0f) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Button(
+                                        onClick = { tareOffset = 0f },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF424242)),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text("Reset", fontSize = 11.sp, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 3. Manual Telemetry Sync Offset
+                        Text("Manual Telemetry Sync Offset", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFFD54F))
+                        Text(
+                            "Fine-tune blade touchdown or turn reversals with video frames",
+                            fontSize = 11.sp,
+                            color = Color(0xFFAAAAAA)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Stepper Buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            listOf(-50L, -10L, 10L, 50L).forEach { delta ->
+                                Button(
+                                    onClick = {
+                                        manualOffsetMs += delta
+                                        offsetInputText = manualOffsetMs.toString()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (delta > 0) "+${delta}ms" else "${delta}ms",
+                                        fontSize = 11.sp,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            if (manualOffsetMs != 0L) {
+                                Button(
+                                    onClick = {
+                                        manualOffsetMs = 0L
+                                        offsetInputText = "0"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF555555)),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text("0ms", fontSize = 11.sp, color = Color(0xFFFFD54F))
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Precise Keyboard Input
+                        OutlinedTextField(
+                            value = offsetInputText,
+                            onValueChange = { newVal ->
+                                offsetInputText = newVal
+                                val parsed = newVal.toLongOrNull()
+                                if (parsed != null) {
+                                    manualOffsetMs = parsed
+                                }
+                            },
+                            label = { Text("Exact Offset (ms)", fontSize = 12.sp) },
+                            prefix = { Text("Offset: ", color = Color(0xFFFFD54F), fontSize = 12.sp) },
+                            suffix = { Text("ms", color = Color(0xFFAAAAAA), fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { showSettingsDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5))
+                    ) {
+                        Text("Done", color = Color.White)
+                    }
+                },
+                containerColor = Color(0xFF1E1E1E)
+            )
+        }
+
+        // 7. Export Options Dialog
         if (showExportDialog) {
             AlertDialog(
                 onDismissRequest = { showExportDialog = false },
@@ -436,18 +600,67 @@ fun PlayerScreen(
                         Button(
                             onClick = {
                                 showExportDialog = false
-                                val csv = ExportManager.exportCsv(context, session, skateSide, tareOffset)
+                                val csv = ExportManager.exportCsv(context, session, skateSide, tareOffset, manualOffsetMs)
                                 ExportManager.shareFile(context, csv, "text/csv", "Share Telemetry CSV")
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("📄 Export CSV Data", fontWeight = FontWeight.SemiBold)
+                            Text("📄 Export CSV Telemetry", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // Option 2: Burned-In MP4 Video with FPS selection
+                        Text("Burned-in Video Framerate:", fontSize = 12.sp, color = Color(0xFFB0BEC5), fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF262626), RoundedCornerShape(8.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(
+                                        if (selectedExportFps == 60) Color(0xFF00E676) else Color.Transparent,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { selectedExportFps = 60 }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "⛸️ 60 FPS (Ultra)",
+                                    color = if (selectedExportFps == 60) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(
+                                        if (selectedExportFps == 30) Color(0xFF00E676) else Color.Transparent,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { selectedExportFps = 30 }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "⚡ 30 FPS (Fast)",
+                                    color = if (selectedExportFps == 30) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // Option 2: Burned-In MP4 Video
                         Button(
                             onClick = {
                                 showExportDialog = false
@@ -456,10 +669,12 @@ fun PlayerScreen(
                                 scope.launch {
                                     try {
                                         val mp4 = ExportManager.exportBurnedInVideo(
-                                            context,
-                                            session,
-                                            skateSide,
-                                            tareOffset,
+                                            context = context,
+                                            session = session,
+                                            skateSide = skateSide,
+                                            tareOffset = tareOffset,
+                                            manualOffsetMs = manualOffsetMs,
+                                            targetFps = selectedExportFps,
                                             onProgress = { p -> exportProgress = p }
                                         )
                                         isExportingVideo = false
@@ -472,7 +687,7 @@ fun PlayerScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("🎬 Export Video with HUD", color = Color.Black, fontWeight = FontWeight.Bold)
+                            Text("🎬 Render & Share Video", color = Color.Black, fontWeight = FontWeight.Bold)
                         }
                     }
                 },

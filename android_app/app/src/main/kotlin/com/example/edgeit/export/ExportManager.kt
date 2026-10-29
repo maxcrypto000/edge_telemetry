@@ -3,21 +3,34 @@ package com.example.edgeit.export
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
-import android.media.*
 import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.FrameDropEffect
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.*
 import com.example.edgeit.model.EdgeType
 import com.example.edgeit.model.SessionTelemetry
 import com.example.edgeit.model.SkateSide
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileWriter
-import java.nio.ByteBuffer
 import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
+@UnstableApi
 object ExportManager {
 
     /**
@@ -27,24 +40,28 @@ object ExportManager {
         context: Context,
         session: SessionTelemetry,
         skateSide: SkateSide,
-        tareOffset: Float
+        tareOffset: Float,
+        manualOffsetMs: Long = 0L
     ): File {
         val baseName = session.videoFile.nameWithoutExtension
         val dir = session.videoFile.parentFile ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
         val csvFile = File(dir, "${baseName}_telemetry.csv")
 
         FileWriter(csvFile).use { writer ->
-            writer.append("VideoTime_ms,VideoTime_formatted,RawAngle_deg,TareOffset_deg,NetAngle_deg,EdgeType,SkateSide\n")
+            writer.append("VideoTime_ms,SyncOffset_ms,AdjustedVideoTime_ms,VideoTime_formatted,RawAngle_deg,TareOffset_deg,NetAngle_deg,EdgeType,SkateSide\n")
 
             for (pt in session.points) {
+                val adjustedTime = pt.videoRelativeMs + manualOffsetMs
                 val netAngle = pt.angleDeg - tareOffset
                 val edgeType = session.getEdgeType(pt.angleDeg, skateSide, tareOffset)
 
-                val sec = pt.videoRelativeMs / 1000
-                val ms = abs(pt.videoRelativeMs % 1000)
+                val sec = adjustedTime / 1000
+                val ms = abs(adjustedTime % 1000)
                 val timeFormatted = String.format(Locale.US, "%02d:%02d.%03d", sec / 60, sec % 60, ms)
 
                 writer.append("${pt.videoRelativeMs},")
+                writer.append("$manualOffsetMs,")
+                writer.append("$adjustedTime,")
                 writer.append("$timeFormatted,")
                 writer.append(String.format(Locale.US, "%.2f,", pt.angleDeg))
                 writer.append(String.format(Locale.US, "%.2f,", tareOffset))
@@ -81,67 +98,45 @@ object ExportManager {
     }
 
     /**
-     * Renders an MP4 video with the blade roll gauge and telemetry HUD burned into every frame.
+     * Renders a fluid MP4 video with the blade roll gauge and telemetry HUD burned into every frame
+     * using Android Media3 Transformer hardware acceleration.
      */
     suspend fun exportBurnedInVideo(
         context: Context,
         session: SessionTelemetry,
         skateSide: SkateSide,
         tareOffset: Float,
+        manualOffsetMs: Long = 0L,
+        targetFps: Int = 60,
         onProgress: (Float) -> Unit
-    ): File = withContext(Dispatchers.Default) {
-        val retriever = MediaMetadataRetriever()
+    ): File = withContext(Dispatchers.Main) {
+        val retriever = android.media.MediaMetadataRetriever()
         retriever.setDataSource(session.videoFile.absolutePath)
 
-        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L
-        val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1080
-        val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1920
-        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val rawWidth = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
+        val rawHeight = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+        val rotation = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        retriever.release()
 
-        // Normalize portrait/landscape
         val isRotated = rotation == 90 || rotation == 270
-        val targetWidth = if (isRotated) rawHeight else rawWidth
-        val targetHeight = if (isRotated) rawWidth else rawHeight
-
-        // Target 720p resolution for high-speed hardware encoding
-        val outWidth = if (targetWidth > targetHeight) 1280 else 720
-        val outHeight = if (targetWidth > targetHeight) 720 else 1280
+        val outWidth = if (isRotated) rawHeight else rawWidth
+        val outHeight = if (isRotated) rawWidth else rawHeight
 
         val baseName = session.videoFile.nameWithoutExtension
         val dir = session.videoFile.parentFile ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
-        val outFile = File(dir, "${baseName}_hud_export.mp4")
+        val outFile = File(dir, "${baseName}_hud_${targetFps}fps.mp4")
         if (outFile.exists()) outFile.delete()
 
-        // 30 fps export
-        val fps = 30
-        val frameIntervalUs = 1_000_000L / fps
-        val totalFrames = ((durationMs * 1000L) / frameIntervalUs).coerceAtLeast(1L)
-
-        // Setup MediaCodec encoder
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000) // 6 Mbps
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val inputSurface = encoder.createInputSurface()
-        encoder.start()
-
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var trackIndex = -1
-        var muxerStarted = false
-
-        val bufferInfo = MediaCodec.BufferInfo()
+        // Persistent bitmap and canvas for drawing overlay
+        val overlayBitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(overlayBitmap)
 
         // Drawing Paints
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.WHITE
-            textSize = 42f
+            color = Color.WHITE
+            textSize = 34f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setShadowLayer(4f, 2f, 2f, android.graphics.Color.BLACK)
+            setShadowLayer(4f, 2f, 2f, Color.BLACK)
         }
 
         val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -149,12 +144,12 @@ object ExportManager {
         }
 
         val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.argb(210, 20, 20, 20)
+            color = Color.argb(215, 18, 18, 18)
             style = Paint.Style.FILL
         }
 
         val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.argb(90, 255, 255, 255)
+            color = Color.argb(100, 255, 255, 255)
             style = Paint.Style.STROKE
             strokeWidth = 3f
         }
@@ -165,43 +160,31 @@ object ExportManager {
         }
 
         val icePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.argb(180, 64, 196, 255)
+            color = Color.argb(190, 64, 196, 255)
             strokeWidth = 4f
             strokeCap = Paint.Cap.ROUND
         }
 
-        try {
-            for (frameIdx in 0 until totalFrames) {
-                val timeUs = frameIdx * frameIntervalUs
-                val currentVideoMs = timeUs / 1000L
+        val overlay: TextureOverlay = object : BitmapOverlay() {
+            override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                val currentVideoMs = (presentationTimeUs / 1000L) + manualOffsetMs
 
-                // Extract video frame
-                val frameBitmap = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                // Clear canvas with transparent color
+                overlayBitmap.eraseColor(Color.TRANSPARENT)
 
-                val canvas = inputSurface.lockCanvas(null)
-
-                // 1. Draw camera video frame scaled
-                if (frameBitmap != null) {
-                    val destRect = Rect(0, 0, outWidth, outHeight)
-                    canvas.drawBitmap(frameBitmap, null, destRect, null)
-                    frameBitmap.recycle()
-                } else {
-                    canvas.drawColor(android.graphics.Color.BLACK)
-                }
-
-                // 2. Fetch Telemetry for this exact millisecond
+                // Fetch Telemetry for this exact millisecond
                 val pt = session.getPointAt(currentVideoMs)
                 val rawAngle = pt?.angleDeg ?: 0f
                 val netAngle = rawAngle - tareOffset
                 val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset)
 
                 val (edgeColor, edgeLabel) = when (edgeType) {
-                    EdgeType.INSIDE -> Pair(android.graphics.Color.parseColor("#00E676"), "INSIDE EDGE")
-                    EdgeType.OUTSIDE -> Pair(android.graphics.Color.parseColor("#FF9100"), "OUTSIDE EDGE")
-                    EdgeType.FLAT -> Pair(android.graphics.Color.WHITE, "FLAT")
+                    EdgeType.INSIDE -> Pair(Color.parseColor("#00E676"), "INSIDE EDGE")
+                    EdgeType.OUTSIDE -> Pair(Color.parseColor("#FF9100"), "OUTSIDE EDGE")
+                    EdgeType.FLAT -> Pair(Color.WHITE, "FLAT")
                 }
 
-                // 3. Draw Floating Sports HUD Card (Top-Right)
+                // Sports HUD Card (Top-Right)
                 val cardW = 280f
                 val cardH = 200f
                 val cardX = outWidth - cardW - 30f
@@ -211,7 +194,7 @@ object ExportManager {
                 canvas.drawRoundRect(cardRect, 20f, 20f, cardBgPaint)
                 canvas.drawRoundRect(cardRect, 20f, 20f, cardBorderPaint)
 
-                // 4. Draw Blade Gauge
+                // Blade Gauge
                 val gaugeCenterX = cardX + cardW / 2f
                 val iceY = cardY + 95f
 
@@ -235,15 +218,15 @@ object ExportManager {
 
                 canvas.restore()
 
-                // 5. Numeric Angle Text
+                // Numeric Angle Text
                 val angleSign = if (netAngle > 0) "+" else ""
                 val angleText = String.format(Locale.US, "%s%.1f°", angleSign, netAngle)
-                textPaint.color = android.graphics.Color.WHITE
+                textPaint.color = Color.WHITE
                 textPaint.textSize = 34f
                 val textW = textPaint.measureText(angleText)
                 canvas.drawText(angleText, gaugeCenterX - textW / 2f, cardY + 145f, textPaint)
 
-                // 6. Edge Badge
+                // Edge Badge
                 badgePaint.color = edgeColor
                 val badgeW = 160f
                 val badgeH = 34f
@@ -266,69 +249,80 @@ object ExportManager {
                 val labelW = labelPaint.measureText(edgeLabel)
                 canvas.drawText(edgeLabel, gaugeCenterX - labelW / 2f, badgeY + 24f, labelPaint)
 
-                // 7. Skate Side indicator (Top-Left badge)
+                // Skate Side indicator (Top-Left badge)
                 val skateLabel = if (skateSide == SkateSide.RIGHT) "RIGHT SKATE" else "LEFT SKATE"
                 val skateTextPaint = Paint(labelPaint).apply {
-                    color = android.graphics.Color.parseColor("#40C4FF")
+                    color = Color.parseColor("#40C4FF")
                     textSize = 24f
                 }
                 canvas.drawText("⛸️ $skateLabel", 40f, 80f, skateTextPaint)
 
-                inputSurface.unlockCanvasAndPost(canvas)
-
-                // Drain encoder output
-                while (true) {
-                    val status = encoder.dequeueOutputBuffer(bufferInfo, 0)
-                    if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        break
-                    } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        if (muxerStarted) throw IllegalStateException("Format changed twice")
-                        trackIndex = muxer.addTrack(encoder.outputFormat)
-                        muxer.start()
-                        muxerStarted = true
-                    } else if (status >= 0) {
-                        val encodedData = encoder.getOutputBuffer(status)
-                        if (encodedData != null && bufferInfo.size > 0 && muxerStarted) {
-                            encodedData.position(bufferInfo.offset)
-                            encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer.writeSampleData(trackIndex, encodedData, bufferInfo)
-                        }
-                        encoder.releaseOutputBuffer(status, false)
-                    }
-                }
-
-                onProgress((frameIdx.toFloat() / totalFrames).coerceIn(0f, 1f))
+                return overlayBitmap
             }
-
-            // Signal End of Stream
-            encoder.signalEndOfInputStream()
-
-            while (true) {
-                val status = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-                if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    break
-                } else if (status >= 0) {
-                    val encodedData = encoder.getOutputBuffer(status)
-                    if (encodedData != null && bufferInfo.size > 0 && muxerStarted) {
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        muxer.writeSampleData(trackIndex, encodedData, bufferInfo)
-                    }
-                    encoder.releaseOutputBuffer(status, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        break
-                    }
-                }
-            }
-        } finally {
-            try { encoder.stop(); encoder.release() } catch (e: Exception) {}
-            try { if (muxerStarted) { muxer.stop(); muxer.release() } } catch (e: Exception) {}
-            retriever.release()
-            inputSurface.release()
         }
 
-        onProgress(1.0f)
-        outFile
+        val videoEffects = mutableListOf<androidx.media3.common.Effect>(
+            OverlayEffect(listOf(overlay))
+        )
+
+        if (targetFps == 30) {
+            try {
+                videoEffects.add(0, FrameDropEffect.createDefaultFrameDropEffect(30f))
+            } catch (e: Exception) {
+                // If frame drop effect unavailable, proceed with default framerate
+            }
+        }
+
+        val effects = Effects(
+            /* audioProcessors = */ emptyList(),
+            /* videoEffects = */ videoEffects
+        )
+
+        val editedMediaItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(session.videoFile)))
+            .setEffects(effects)
+            .build()
+
+        suspendCancellableCoroutine { continuation ->
+            val transformer = Transformer.Builder(context)
+                .setVideoMimeType(MimeTypes.VIDEO_H264)
+                .addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        onProgress(1.0f)
+                        if (continuation.isActive) {
+                            continuation.resume(outFile)
+                        }
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                        exportException: ExportException
+                    ) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(exportException)
+                        }
+                    }
+                })
+                .build()
+
+            // Progress polling loop
+            val pollingJob = CoroutineScope(Dispatchers.Main).launch {
+                val progressHolder = ProgressHolder()
+                while (continuation.isActive) {
+                    val state = transformer.getProgress(progressHolder)
+                    if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                        onProgress(progressHolder.progress / 100f)
+                    }
+                    delay(150)
+                }
+            }
+
+            continuation.invokeOnCancellation {
+                pollingJob.cancel()
+                transformer.cancel()
+            }
+
+            transformer.start(editedMediaItem, outFile.absolutePath)
+        }
     }
 }
-

@@ -64,9 +64,11 @@ dependencies {
   implementation(libs.androidx.camera.video)
   implementation(libs.androidx.camera.view)
 
-  // Media3 ExoPlayer
+  // Media3 ExoPlayer & Transformer
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui)
+  implementation(libs.androidx.media3.transformer)
+  implementation(libs.androidx.media3.effect)
 
   // Compose
   implementation(libs.androidx.compose.ui)

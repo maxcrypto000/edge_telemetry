@@ -69,6 +69,7 @@ fun MainScreen(
     var showCalibrateDialog by remember { mutableStateOf(false) }
     var isCalibrating by remember { mutableStateOf(false) }
     var showStandbyDialog by remember { mutableStateOf(false) }
+    var showTopOverflowMenu by remember { mutableStateOf(false) }
 
     // Session synchronization tracking
     var videoStartEpochMs by remember { mutableLongStateOf(0L) }
@@ -246,38 +247,18 @@ fun MainScreen(
                     )
                 }
 
-                // Connect / Disconnect / Standby / Reset Action Buttons
+                // Connect / Disconnect Action Button + Overflow '⋮' Menu
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (connectionState) {
                         is BleConnectionState.Connected -> {
                             Button(
                                 onClick = { bleManager.disconnect() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF424242)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                 modifier = Modifier.height(28.dp),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Disconnect", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
-                            }
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Button(
-                                onClick = { showStandbyDialog = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5E35B1)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text("Sleep 🌙", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
-                            }
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Button(
-                                onClick = { bleManager.forceReset() },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text("Reset", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                Text("Disconnect", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
                         }
                         is BleConnectionState.Scanning, is BleConnectionState.Connecting -> {
@@ -301,16 +282,56 @@ fun MainScreen(
                             ) {
                                 Text("Connect", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Button(
-                                onClick = { bleManager.forceReset() },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF424242)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text("Reset", fontSize = 11.sp, color = Color(0xFFB0BEC5), maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    // Overflow Menu
+                    Box {
+                        IconButton(
+                            onClick = { showTopOverflowMenu = true },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Text("⋮", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        DropdownMenu(
+                            expanded = showTopOverflowMenu,
+                            onDismissRequest = { showTopOverflowMenu = false },
+                            modifier = Modifier.background(Color(0xFF262626))
+                        ) {
+                            if (connectionState is BleConnectionState.Connected) {
+                                DropdownMenuItem(
+                                    text = { Text("🎯 Calibrate Sensor (Zero Gyro)", color = Color.White, fontSize = 13.sp) },
+                                    onClick = {
+                                        showTopOverflowMenu = false
+                                        showCalibrateDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("🌙 Sleep Skate (Standby)", color = Color(0xFFB39DDB), fontSize = 13.sp) },
+                                    onClick = {
+                                        showTopOverflowMenu = false
+                                        showStandbyDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("↻ Force Re-sync Clock", color = Color(0xFF80CBC4), fontSize = 13.sp) },
+                                    onClick = {
+                                        showTopOverflowMenu = false
+                                        bleManager.syncClock()
+                                    }
+                                )
+                                HorizontalDivider(color = Color(0x33FFFFFF))
                             }
+                            DropdownMenuItem(
+                                text = { Text("⚠️ Reset BLE Adapter", color = Color(0xFFEF9A9A), fontSize = 13.sp) },
+                                onClick = {
+                                    showTopOverflowMenu = false
+                                    bleManager.forceReset()
+                                }
+                            )
                         }
                     }
                 }
@@ -323,7 +344,7 @@ fun MainScreen(
                         .fillMaxWidth()
                         .padding(top = 6.dp)
                         .background(Color(0xCC1A1A1A), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -334,7 +355,7 @@ fun MainScreen(
                                 .size(7.dp)
                                 .background(if (isSynced) Color(0xFF00E676) else Color(0xFFFF9100), CircleShape)
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (isSynced) "Synced (${lastRtt ?: 0}ms)" else "Not Synced",
                             color = if (isSynced) Color(0xFF81C784) else Color(0xFFFFB74D),
@@ -346,50 +367,23 @@ fun MainScreen(
                         )
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Skate Side Toggle
-                        Box(
-                            modifier = Modifier
-                                .background(Color(0xFF333333), RoundedCornerShape(6.dp))
-                                .clickable {
-                                    skateSide = if (skateSide == SkateSide.RIGHT) SkateSide.LEFT else SkateSide.RIGHT
-                                }
-                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = if (skateSide == SkateSide.RIGHT) "Right" else "Left",
-                                color = Color(0xFF80D8FF),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        // Calibrate Sensor Button
-                        Button(
-                            onClick = { showCalibrateDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                            modifier = Modifier.height(26.dp),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text("Calibrate 🎯", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
-                        }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        Button(
-                            onClick = { bleManager.syncClock() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF26A69A)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                            modifier = Modifier.height(26.dp),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text("Sync ↻", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
-                        }
+                    // Skate Side Toggle
+                    Box(
+                        modifier = Modifier
+                            .background(Color(0xFF333333), RoundedCornerShape(6.dp))
+                            .clickable {
+                                skateSide = if (skateSide == SkateSide.RIGHT) SkateSide.LEFT else SkateSide.RIGHT
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (skateSide == SkateSide.RIGHT) "Right Skate ⛸️" else "Left Skate ⛸️",
+                            color = Color(0xFF80D8FF),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
@@ -460,7 +454,23 @@ fun MainScreen(
                     .border(1.dp, Color(0xFF4CAF50), RoundedCornerShape(16.dp))
                     .padding(18.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // Top-right '✕' Dismiss Button
+                IconButton(
+                    onClick = {
+                        lastRecordedVideoFile = null
+                        bleManager.resetDumpState()
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(28.dp)
+                ) {
+                    Text("✕", color = Color(0xFFAAAAAA), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text(
                         text = "SESSION CAPTURED",
                         color = Color(0xFF4CAF50),
@@ -630,6 +640,10 @@ fun MainScreen(
                             if (!isConnected) {
                                 bleManager.addLog("Connect to 'edge-it' before recording!")
                             } else {
+                                // Dismiss previous session banner on new REC
+                                lastRecordedVideoFile = null
+                                bleManager.resetDumpState()
+
                                 isWaitingForAck = true
                                 bleManager.addLog("[USER] REC clicked -> Sent START via BLE")
                                 bleManager.sendStart()

@@ -601,8 +601,10 @@ void processBleCommand(const char* cmd) {
     Serial.println(F("[BLE RX] START -> Beginning 100Hz recording to QSPI Flash"));
     startRecording(0); // 0 = continuous until STOP command
 
-    const char* rsp = "ACK_START\n";
-    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+    uint32_t now = millis();
+    char rsp[48];
+    int len = snprintf(rsp, sizeof(rsp), "ACK_START %lu\n", (unsigned long)now);
+    bleuart.write((const uint8_t*)rsp, len);
     Serial.print(F("[BLE TX] "));
     Serial.print(rsp);
   }
