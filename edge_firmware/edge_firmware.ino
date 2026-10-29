@@ -518,6 +518,72 @@ void updateLeds() {
 // 7. BLE PROTOCOL & DISPATCHER
 // =============================================================================
 
+void dumpOverBle() {
+  if (currentState == STATE_RECORDING) {
+    const char* err = "ERR_RECORDING_ACTIVE\n";
+    bleuart.write((const uint8_t*)err, strlen(err));
+    Serial.println(F("[BLE DUMP ERROR] Cannot dump while recording is active. Send STOP first."));
+    return;
+  }
+  if (!fatfs.exists(TELEMETRY_FILENAME)) {
+    const char* err = "ERR_NO_DATA\n";
+    bleuart.write((const uint8_t*)err, strlen(err));
+    Serial.println(F("[BLE DUMP ERROR] No telemetry file found."));
+    return;
+  }
+
+  File32 f = fatfs.open(TELEMETRY_FILENAME, FILE_READ);
+  if (!f.isOpen()) {
+    const char* err = "ERR_OPEN_FAILED\n";
+    bleuart.write((const uint8_t*)err, strlen(err));
+    Serial.println(F("[BLE DUMP ERROR] Failed to open telemetry file for reading."));
+    return;
+  }
+
+  size_t fileSize = f.fileSize();
+  char header[48];
+  int hlen = snprintf(header, sizeof(header), "ACK_DUMP %lu\n", (unsigned long)fileSize);
+  bleuart.write((const uint8_t*)header, hlen);
+  bleuart.flush();
+  delay(40); // Allow central to process header and enter binary reception mode
+
+  uint8_t buffer[240];
+  size_t bytesSent = 0;
+
+  while (f.available() && Bluefruit.connected()) {
+    size_t toRead = sizeof(buffer);
+    if (toRead > (size_t)f.available()) toRead = f.available();
+    int bytesRead = f.read(buffer, toRead);
+    if (bytesRead <= 0) break;
+
+    size_t written = 0;
+    while (written < (size_t)bytesRead && Bluefruit.connected()) {
+      size_t ret = bleuart.write(buffer + written, bytesRead - written);
+      if (ret > 0) {
+        written += ret;
+      } else {
+        delay(4); // Wait for BLE stack TX FIFO to clear
+      }
+    }
+    bytesSent += bytesRead;
+  }
+
+  f.close();
+  bleuart.flush();
+
+  if (Bluefruit.connected()) {
+    const char* doneMsg = "\nDUMP_DONE\n";
+    bleuart.write((const uint8_t*)doneMsg, strlen(doneMsg));
+    bleuart.flush();
+  }
+
+  Serial.print(F("[BLE DUMP] Completed. Sent "));
+  Serial.print(bytesSent);
+  Serial.print(F(" of "));
+  Serial.print(fileSize);
+  Serial.println(F(" bytes."));
+}
+
 void processBleCommand(const char* cmd) {
   // Trim leading whitespace
   while (*cmd == ' ' || *cmd == '\t') cmd++;
@@ -550,6 +616,10 @@ void processBleCommand(const char* cmd) {
 
     Serial.print(F("[BLE TX] "));
     Serial.print(rsp);
+  }
+  else if (strcasecmp(cmd, "DUMP") == 0) {
+    Serial.println(F("[BLE RX] DUMP -> Streaming binary telemetry to central"));
+    dumpOverBle();
   }
   else if (strcasecmp(cmd, "DISCONNECT") == 0) {
     Serial.println(F("[BLE RX] DISCONNECT -> Terminating BLE connection from peripheral"));
@@ -621,10 +691,10 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
 
   Serial.println(F("\n[BLE] Disconnected from peer. Restarting advertising..."));
   
-  // If recording was active, safely stop and save data
   if (currentState == STATE_RECORDING) {
-    Serial.println(F("[BLE] Stopping active recording due to disconnect."));
-    stopRecording();
+    Serial.println(F("[BLE] Disconnected while recording: continuing autonomous 100Hz IMU logging to flash."));
+    // Skater is on the ice out of phone range: KEEP LOGGING!
+    // Bluefruit.Advertising.restartOnDisconnect(true) will advertise so phone can auto-reconnect.
   }
   Serial.print(F("Command > "));
 }

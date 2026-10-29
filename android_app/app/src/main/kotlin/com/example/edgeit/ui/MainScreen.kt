@@ -11,6 +11,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,9 +35,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.edgeit.ble.BleConnectionState
 import com.example.edgeit.ble.BleManager
+import com.example.edgeit.ble.DumpState
 import com.example.edgeit.camera.CameraManager
+import com.example.edgeit.model.SessionTelemetry
+import com.example.edgeit.model.SkateSide
+import com.example.edgeit.model.TelemetryParser
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileOutputStream
 
 @Composable
 fun MainScreen(
@@ -46,18 +52,24 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
 
     val connectionState by bleManager.connectionState.collectAsState()
     val clockOffset by bleManager.clockOffsetMs.collectAsState()
     val lastRtt by bleManager.lastRttMs.collectAsState()
     val logs by bleManager.logs.collectAsState()
+    val dumpState by bleManager.dumpState.collectAsState()
 
     val isRecording by cameraManager.isRecording.collectAsState()
     val durationSec by cameraManager.recordingDurationSec.collectAsState()
 
     var isWaitingForAck by remember { mutableStateOf(false) }
     var permissionsGranted by remember { mutableStateOf(false) }
+
+    // Session synchronization tracking
+    var videoStartEpochMs by remember { mutableLongStateOf(0L) }
+    var lastRecordedVideoFile by remember { mutableStateOf<File?>(null) }
+    var activePlaybackSession by remember { mutableStateOf<SessionTelemetry?>(null) }
+    var skateSide by remember { mutableStateOf(SkateSide.RIGHT) }
 
     val previewView = remember { PreviewView(context) }
 
@@ -103,8 +115,9 @@ fun MainScreen(
     LaunchedEffect(Unit) {
         bleManager.onAckStartReceived = {
             isWaitingForAck = false
+            videoStartEpochMs = System.currentTimeMillis()
             val moviesDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
-            val videoFile = File(moviesDir, "edge_skate_${System.currentTimeMillis()}.mp4")
+            val videoFile = File(moviesDir, "edge_skate_${videoStartEpochMs}.mp4")
             bleManager.addLog("[CAMERA] ACK_START received! Launching video recording into ${videoFile.name}")
             cameraManager.startRecording(
                 outputFile = videoFile,
@@ -112,7 +125,8 @@ fun MainScreen(
                     bleManager.addLog("[CAMERA] Video capture active at 60 fps")
                 },
                 onFinalized = { file ->
-                    bleManager.addLog("[CAMERA] Video saved: ${file.name} (${file.length() / 1024} KB)")
+                    lastRecordedVideoFile = file
+                    bleManager.addLog("[CAMERA] Video saved cleanly: ${file.name} (${file.length() / 1024} KB)")
                 },
                 onError = { err ->
                     bleManager.addLog("[CAMERA ERROR] $err")
@@ -123,8 +137,50 @@ fun MainScreen(
         bleManager.onAckStopReceived = { recordsCount ->
             bleManager.addLog("[SUMMARY] Session complete. $recordsCount IMU records on skate flash.")
         }
+
+        bleManager.onDumpCompleted = { bytes ->
+            val vFile = lastRecordedVideoFile
+            val offset = clockOffset ?: 0L
+            if (vFile != null && bytes.isNotEmpty()) {
+                val binFile = File(vFile.parentFile, vFile.nameWithoutExtension + ".bin")
+                try {
+                    FileOutputStream(binFile).use { it.write(bytes) }
+                    val points = TelemetryParser.parseBinary(bytes, offset, videoStartEpochMs)
+                    bleManager.addLog("[SYNC] Parsed ${points.size} telemetry points synced with video!")
+                    val session = SessionTelemetry(
+                        videoFile = vFile,
+                        binFile = binFile,
+                        videoStartEpochMs = videoStartEpochMs,
+                        clockOffsetMs = offset,
+                        points = points
+                    )
+                    activePlaybackSession = session
+                } catch (e: Exception) {
+                    bleManager.addLog("[ERROR] Failed to save binary dump: ${e.message}")
+                }
+            }
+        }
     }
 
+    // -------------------------------------------------------------
+    // Fullscreen Telemetry Video Player View
+    // -------------------------------------------------------------
+    val sessionToPlay = activePlaybackSession
+    if (sessionToPlay != null) {
+        PlayerScreen(
+            session = sessionToPlay,
+            initialSkateSide = skateSide,
+            onClose = {
+                activePlaybackSession = null
+                bleManager.resetDumpState()
+            }
+        )
+        return
+    }
+
+    // -------------------------------------------------------------
+    // Main Live Camera & Recording Screen
+    // -------------------------------------------------------------
     Box(modifier = modifier.fillMaxSize().background(Color.Black)) {
         // 1. Camera Viewfinder (Full Screen)
         if (permissionsGranted) {
@@ -186,89 +242,145 @@ fun MainScreen(
                             Button(
                                 onClick = { bleManager.disconnect() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF424242)),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Disconnect", fontSize = 11.sp, color = Color.White)
+                                Text("Disconnect", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Button(
                                 onClick = { bleManager.forceReset() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Force Reset", fontSize = 11.sp, color = Color.White)
+                                Text("Reset", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
                         }
                         is BleConnectionState.Scanning, is BleConnectionState.Connecting -> {
                             Button(
                                 onClick = { bleManager.forceReset() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Cancel", fontSize = 11.sp, color = Color.White)
+                                Text("Cancel", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
                         }
                         is BleConnectionState.Disconnected -> {
                             Button(
                                 onClick = { bleManager.startScanAndConnect() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5)),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Connect", fontSize = 12.sp, color = Color.White)
+                                Text("Connect", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Button(
                                 onClick = { bleManager.forceReset() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF424242)),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Reset", fontSize = 11.sp, color = Color(0xFFB0BEC5))
+                                Text("Reset", fontSize = 11.sp, color = Color(0xFFB0BEC5), maxLines = 1, softWrap = false)
                             }
                         }
                     }
                 }
             }
 
-            // Sync Stats & Ping Button (When Connected)
+            // Sync Stats & Skate Side Selector (When Connected)
             AnimatedVisibility(visible = connectionState is BleConnectionState.Connected) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp)
-                        .background(Color(0xCC1A1A1A), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(top = 6.dp)
+                        .background(Color(0xCC1A1A1A), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
-                        val offsetText = clockOffset?.let { "${it}ms" } ?: "Not Synced"
-                        val rttText = lastRtt?.let { "${it}ms" } ?: "--"
+                    val isSynced = clockOffset != null
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(if (isSynced) Color(0xFF00E676) else Color(0xFFFF9100), CircleShape)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Offset: $offsetText | RTT: $rttText",
-                            color = if (clockOffset != null) Color(0xFF81C784) else Color(0xFFFFB74D),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFamily = FontFamily.Monospace
+                            text = if (isSynced) "Synced (${lastRtt ?: 0}ms)" else "Clock Not Synced",
+                            color = if (isSynced) Color(0xFF81C784) else Color(0xFFFFB74D),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
-                    Button(
-                        onClick = { bleManager.syncClock() },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(28.dp)
-                    ) {
-                        Text("Sync Clock", fontSize = 11.sp, color = Color.White)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Skate Side Toggle
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0xFF333333), RoundedCornerShape(6.dp))
+                                .clickable {
+                                    skateSide = if (skateSide == SkateSide.RIGHT) SkateSide.LEFT else SkateSide.RIGHT
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = if (skateSide == SkateSide.RIGHT) "Right Skate" else "Left Skate",
+                                color = Color(0xFF80D8FF),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        Button(
+                            onClick = { bleManager.syncClock() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.height(26.dp),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text("Sync ↻", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
 
-            // On-Screen Event Logs (Last 4 events for Functional Test 3 Verification)
+            // Ice Autonomous Recording Alert (When out of BLE range during active recording)
+            AnimatedVisibility(visible = isRecording && connectionState !is BleConnectionState.Connected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .background(Color(0xE6E65100), RoundedCornerShape(8.dp))
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = "⚠️ SKATE OUT OF RANGE — RECORDING CONTINUES ON FLASH (AUTO-RECONNECTING...)",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            // On-Screen Event Logs
             val listState = rememberLazyListState()
             LaunchedEffect(logs.size) {
                 if (logs.isNotEmpty()) {
@@ -279,7 +391,7 @@ fun MainScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 110.dp)
+                    .heightIn(max = 95.dp)
                     .padding(top = 8.dp)
                     .background(Color(0x99000000), RoundedCornerShape(8.dp))
                     .padding(8.dp)
@@ -289,7 +401,7 @@ fun MainScreen(
                         Text(
                             text = logEntry,
                             color = when {
-                                logEntry.contains("ACK_START") || logEntry.contains("Offset") -> Color(0xFF69F0AE)
+                                logEntry.contains("ACK_START") || logEntry.contains("DUMP") || logEntry.contains("Offset") -> Color(0xFF69F0AE)
                                 logEntry.contains("ERROR") -> Color(0xFFFF5252)
                                 logEntry.contains("PONG") -> Color(0xFF40C4FF)
                                 else -> Color(0xFFE0E0E0)
@@ -303,7 +415,118 @@ fun MainScreen(
             }
         }
 
-        // 3. Bottom Controls (Prominent Event-Driven REC / STOP Button)
+        // 3. Post-Recording Telemetry Download Hub Card (Shown after recording finishes)
+        val videoFile = lastRecordedVideoFile
+        if (!isRecording && videoFile != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+                    .background(Color(0xEE1E1E1E), RoundedCornerShape(16.dp))
+                    .border(1.dp, Color(0xFF4CAF50), RoundedCornerShape(16.dp))
+                    .padding(18.dp)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "SESSION CAPTURED",
+                        color = Color(0xFF4CAF50),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = videoFile.name,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    when (val dump = dumpState) {
+                        is DumpState.Idle -> {
+                            val isConnected = connectionState is BleConnectionState.Connected
+                            Button(
+                                onClick = { bleManager.startDump() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
+                                enabled = isConnected,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp)
+                            ) {
+                                Text(
+                                    text = if (isConnected) "Download Skate Telemetry" else "Connect Skate to Download",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                        is DumpState.WaitingForHeader -> {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(color = Color(0xFF00E676), modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Connecting to telemetry stream...",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        is DumpState.Downloading -> {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                LinearProgressIndicator(
+                                    progress = { dump.progress },
+                                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                                    color = Color(0xFF00E676),
+                                    trackColor = Color(0x33FFFFFF)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Streaming IMU Flash: ${(dump.progress * 100).toInt()}% (${dump.bytesReceived} / ${dump.totalBytes} bytes)",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        is DumpState.Completed -> {
+                            Button(
+                                onClick = {
+                                    // Session is ready
+                                    bleManager.onDumpCompleted?.invoke(dump.data)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp)
+                            ) {
+                                Text(
+                                    text = "Open Telemetry Video Player ▶",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                        is DumpState.Error -> {
+                            Text(
+                                text = "Download Error: ${dump.message}",
+                                color = Color(0xFFFF5252),
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = { bleManager.startDump() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5))
+                            ) {
+                                Text("Retry Download", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Bottom Controls (Event-Driven REC / STOP Button)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -399,4 +622,5 @@ fun MainScreen(
         }
     }
 }
+
 

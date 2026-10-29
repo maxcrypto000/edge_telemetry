@@ -23,6 +23,14 @@ sealed class BleConnectionState {
     data class Connected(val deviceName: String, val address: String) : BleConnectionState()
 }
 
+sealed class DumpState {
+    object Idle : DumpState()
+    object WaitingForHeader : DumpState()
+    data class Downloading(val bytesReceived: Int, val totalBytes: Int, val progress: Float) : DumpState()
+    data class Completed(val data: ByteArray) : DumpState()
+    data class Error(val message: String) : DumpState()
+}
+
 class BleManager(private val context: Context) {
     companion object {
         private const val TAG = "EdgeIt_BLE"
@@ -44,12 +52,22 @@ class BleManager(private val context: Context) {
     private var currentScanCallback: ScanCallback? = null
     private var disconnectJob: Job? = null
 
+    // True while recording session is active (for auto-reconnect on ice)
+    var isSessionActive: Boolean = false
+
     // Deduplication of incoming BLE messages within short window
     private var lastMessageText: String = ""
     private var lastMessageTimeMs: Long = 0
 
     private val _connectionState = MutableStateFlow<BleConnectionState>(BleConnectionState.Disconnected)
     val connectionState: StateFlow<BleConnectionState> = _connectionState.asStateFlow()
+
+    private val _dumpState = MutableStateFlow<DumpState>(DumpState.Idle)
+    val dumpState: StateFlow<DumpState> = _dumpState.asStateFlow()
+
+    private var dumpExpectedBytes: Int = 0
+    private var dumpBuffer: java.io.ByteArrayOutputStream? = null
+    var onDumpCompleted: ((ByteArray) -> Unit)? = null
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -235,9 +253,20 @@ class BleManager(private val context: Context) {
                 gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 gatt?.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                addLog("GATT Disconnected cleanly")
+                addLog("GATT Disconnected")
                 disconnectJob?.cancel()
                 cleanupGatt()
+
+                // If on ice during an active recording session, attempt auto-reconnect
+                if (isSessionActive) {
+                    addLog("[ICE] Out of range! Skate recording autonomously. Auto-reconnecting...")
+                    CoroutineScope(Dispatchers.Main).launch {
+                        delay(1200)
+                        if (isSessionActive && _connectionState.value is BleConnectionState.Disconnected) {
+                            startScanAndConnect()
+                        }
+                    }
+                }
             }
         }
 
@@ -265,6 +294,15 @@ class BleManager(private val context: Context) {
                     val name = gatt.device.name ?: TARGET_DEVICE_NAME
                     _connectionState.value = BleConnectionState.Connected(name, gatt.device.address)
                     addLog("Ready for telemetry commands!")
+
+                    // Auto-sync clock upon connection
+                    CoroutineScope(Dispatchers.Main).launch {
+                        delay(400)
+                        if (_connectionState.value is BleConnectionState.Connected) {
+                            addLog("[AUTO-SYNC] Performing initial clock synchronization...")
+                            syncClock()
+                        }
+                    }
                 } else {
                     addLog("Nordic UART Service not found on device!")
                 }
@@ -278,8 +316,7 @@ class BleManager(private val context: Context) {
             // Guard against duplicate callback on Android 13+
             if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
                 characteristic?.value?.let { data ->
-                    val text = String(data, StandardCharsets.UTF_8).trim()
-                    handleIncomingMessage(text)
+                    handleIncomingData(data)
                 }
             }
         }
@@ -290,15 +327,57 @@ class BleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            val text = String(value, StandardCharsets.UTF_8).trim()
-            handleIncomingMessage(text)
+            handleIncomingData(value)
         }
+    }
+
+    private fun handleIncomingData(value: ByteArray) {
+        val currentDump = _dumpState.value
+        if (currentDump is DumpState.Downloading) {
+            // Check if this chunk is the completion sentinel "\nDUMP_DONE\n"
+            val textCheck = try {
+                String(value, StandardCharsets.UTF_8).trim()
+            } catch (e: Exception) {
+                ""
+            }
+
+            if (textCheck.contains("DUMP_DONE")) {
+                val finalBytes = dumpBuffer?.toByteArray() ?: ByteArray(0)
+                addLog("[DUMP] Completed via DUMP_DONE! Received ${finalBytes.size} bytes.")
+                _dumpState.value = DumpState.Completed(finalBytes)
+                CoroutineScope(Dispatchers.Main).launch {
+                    onDumpCompleted?.invoke(finalBytes)
+                }
+                return
+            }
+
+            // Write raw binary payload into buffer
+            dumpBuffer?.write(value)
+            val currentSize = dumpBuffer?.size() ?: 0
+            val total = dumpExpectedBytes
+            val progress = if (total > 0) (currentSize.toFloat() / total).coerceIn(0f, 1f) else 0f
+            _dumpState.value = DumpState.Downloading(currentSize, total, progress)
+
+            if (currentSize >= total && total > 0) {
+                val finalBytes = dumpBuffer?.toByteArray() ?: ByteArray(0)
+                addLog("[DUMP] All $total bytes received! Finalizing...")
+                _dumpState.value = DumpState.Completed(finalBytes)
+                CoroutineScope(Dispatchers.Main).launch {
+                    onDumpCompleted?.invoke(finalBytes)
+                }
+            }
+            return
+        }
+
+        // Standard text message processing
+        val text = String(value, StandardCharsets.UTF_8).trim()
+        handleIncomingMessage(text)
     }
 
     private fun handleIncomingMessage(text: String) {
         val receiveTimeMs = System.currentTimeMillis()
 
-        // Deduplicate identical packets received within 150ms
+        // Deduplicate identical text packets received within 150ms
         if (text == lastMessageText && (receiveTimeMs - lastMessageTimeMs) < 150) {
             Log.d(TAG, "Deduplicated repeated BLE RX message: $text")
             return
@@ -319,22 +398,59 @@ class BleManager(private val context: Context) {
                 addLog("[SYNC] PONG received! RTT=${rtt}ms, Clock Offset=${offset}ms")
             }
             text.startsWith("ACK_START") -> {
+                isSessionActive = true
                 addLog("[EVENT] ACK_START received! Triggering camera instantly...")
                 CoroutineScope(Dispatchers.Main).launch {
                     onAckStartReceived?.invoke()
                 }
             }
             text.startsWith("ACK_STOP") -> {
+                isSessionActive = false
                 val count = text.substringAfter("ACK_STOP").trim().toLongOrNull() ?: 0L
                 addLog("[EVENT] ACK_STOP received! Total records on skate: $count")
                 CoroutineScope(Dispatchers.Main).launch {
                     onAckStopReceived?.invoke(count)
                 }
             }
+            text.startsWith("ACK_DUMP") -> {
+                val expected = text.substringAfter("ACK_DUMP").trim().toIntOrNull() ?: 0
+                if (expected > 0) {
+                    dumpExpectedBytes = expected
+                    dumpBuffer = java.io.ByteArrayOutputStream(expected)
+                    _dumpState.value = DumpState.Downloading(0, expected, 0f)
+                    addLog("[DUMP] Skate initiating stream: $expected bytes expected")
+                } else {
+                    _dumpState.value = DumpState.Error("No data on skate flash")
+                    addLog("[DUMP ERROR] Skate reported 0 bytes to dump")
+                }
+            }
+            text.startsWith("ERR_") -> {
+                _dumpState.value = DumpState.Error(text)
+                addLog("[BLE ERROR] $text")
+            }
             text.startsWith("ACK_DISCONNECT") -> {
                 addLog("[EVENT] Skate ACK_DISCONNECT received")
             }
         }
+    }
+
+    fun startDump() {
+        if (_connectionState.value !is BleConnectionState.Connected) {
+            addLog("[DUMP] Cannot dump: Not connected to skate")
+            _dumpState.value = DumpState.Error("Not connected")
+            return
+        }
+        addLog("[DUMP] Requesting telemetry binary dump...")
+        dumpExpectedBytes = 0
+        dumpBuffer = java.io.ByteArrayOutputStream()
+        _dumpState.value = DumpState.WaitingForHeader
+        sendCommand("DUMP")
+    }
+
+    fun resetDumpState() {
+        _dumpState.value = DumpState.Idle
+        dumpBuffer = null
+        dumpExpectedBytes = 0
     }
 
     @SuppressLint("MissingPermission")
