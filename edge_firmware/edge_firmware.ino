@@ -5,7 +5,7 @@
  * 
  * Capabilities:
  * - Deterministic 100Hz (10ms) sampling loop
- * - LSM6DS3 6-DoF IMU read (accel + gyro) with gyro zero-rate bias calibration
+ * - LSM6DS3 6-DoF IMU read (accel + gyro) with hardware power management & gyro calibration
  * - 6-DoF Madgwick sensor fusion filter for real-time edge angle (Roll)
  * - 2MB Onboard QSPI NOR Flash storage via Adafruit_SPIFlash + FatFS (SdFat)
  * - 8-byte packed binary struct persistence with 256-byte (32-record) RAM page buffer
@@ -209,6 +209,43 @@ uint32_t totalRecordsWritten = 0;
 // =============================================================================
 // 5. HELPER FUNCTIONS
 // =============================================================================
+
+// Explicitly power on onboard LSM6DS3TR-C (connected to P1.08 / 6D_PWR)
+void powerOnIMU() {
+#ifdef PIN_LSM6DS3TR_C_POWER
+  pinMode(PIN_LSM6DS3TR_C_POWER, OUTPUT);
+  digitalWrite(PIN_LSM6DS3TR_C_POWER, HIGH);
+#elif defined(D15)
+  pinMode(D15, OUTPUT);
+  digitalWrite(D15, HIGH);
+#endif
+
+#if defined(NRF52840_XXAA)
+  // Ensure high-drive power delivery on P1.08 (internal 6D_PWR)
+  NRF_P1->PIN_CNF[8] = ((uint32_t)NRF_GPIO_PIN_DIR_OUTPUT << GPIO_PIN_CNF_DIR_Pos)
+                            | ((uint32_t)NRF_GPIO_PIN_INPUT_DISCONNECT << GPIO_PIN_CNF_INPUT_Pos)
+                            | ((uint32_t)NRF_GPIO_PIN_NOPULL << GPIO_PIN_CNF_PULL_Pos)
+                            | ((uint32_t)NRF_GPIO_PIN_H0H1 << GPIO_PIN_CNF_DRIVE_Pos)
+                            | ((uint32_t)NRF_GPIO_PIN_NOSENSE << GPIO_PIN_CNF_SENSE_Pos);
+  NRF_P1->OUTSET = (1UL << 8);
+#endif
+
+  // Allow 60ms for power rail and internal regulator to settle (datasheet cold boot: 35-50ms)
+  delay(60);
+}
+
+// Probe an I2C address for WHO_AM_I register (0x0F)
+uint8_t probeI2C(TwoWire &wireInstance, uint8_t addr) {
+  wireInstance.beginTransmission(addr);
+  wireInstance.write((uint8_t)0x0F);
+  if (wireInstance.endTransmission(false) != 0) {
+    return 0x00;
+  }
+  if (wireInstance.requestFrom((uint8_t)addr, (size_t)1) != 1) {
+    return 0x00;
+  }
+  return (uint8_t)wireInstance.read();
+}
 
 bool formatFlash() {
   Serial.println(F("\n[FLASH] Formatting 2MB QSPI Flash with FatFS..."));
@@ -445,6 +482,11 @@ void setup() {
   Serial.println(F("    edge-it Telemetry - Phase 1 Bootstrapping     "));
   Serial.println(F("=================================================="));
 
+#if !defined(TARGET_SEEED_XIAO_NRF52840_SENSE) && !defined(TARGET_SEEED_XIAO_NRF52840_SENSE_PLUS)
+  Serial.println(F("[BOARD WARNING] Board selected in Arduino IDE appears to be 'XIAO nRF52840' instead of 'XIAO nRF52840 Sense'!"));
+  Serial.println(F("[BOARD WARNING] Please select: Tools > Board > Seeed nRF52 Boards > Seeed XIAO nRF52840 Sense"));
+#endif
+
   // 1. Initialize QSPI Flash
   Serial.print(F("[INIT] Initializing 2MB QSPI Flash... "));
   if (!flash.begin(&p25q16h) && !flash.begin()) {
@@ -470,22 +512,82 @@ void setup() {
     Serial.println(F("OK!"));
   }
 
-  // 3. Initialize I2C & LSM6DS3 IMU
-  Serial.print(F("[INIT] Initializing LSM6DS3 IMU @ 100Hz... "));
+  // 3. Power on and Initialize LSM6DS3 IMU
+  Serial.println(F("[INIT] Powering on onboard LSM6DS3TR-C IMU (P1.08 / 6D_PWR)..."));
+  powerOnIMU();
+
+#if WIRE_INTERFACES_COUNT > 1
+  Wire1.begin();
+#endif
   Wire.begin();
-  
-  // Set IMU sampling rates to 104Hz (closest hardware ODR to 100Hz)
-  imu.settings.accelSampleRate = 104;
+
+  // I2C Diagnostic Probe
+  uint8_t detectedAddr = 0;
+#if WIRE_INTERFACES_COUNT > 1
+  uint8_t id1_6a = probeI2C(Wire1, 0x6A);
+  uint8_t id1_6b = probeI2C(Wire1, 0x6B);
+  if (id1_6a == 0x69 || id1_6a == 0x6A) {
+    detectedAddr = 0x6A;
+    Serial.print(F("[INIT] Found LSM6DS3 on Wire1 at 0x6A (WHO_AM_I = 0x"));
+    Serial.print(id1_6a, HEX);
+    Serial.println(F(")"));
+  } else if (id1_6b == 0x69 || id1_6b == 0x6A) {
+    detectedAddr = 0x6B;
+    Serial.print(F("[INIT] Found LSM6DS3 on Wire1 at 0x6B (WHO_AM_I = 0x"));
+    Serial.print(id1_6b, HEX);
+    Serial.println(F(")"));
+  }
+#endif
+
+  if (detectedAddr == 0) {
+    uint8_t id0_6a = probeI2C(Wire, 0x6A);
+    uint8_t id0_6b = probeI2C(Wire, 0x6B);
+    if (id0_6a == 0x69 || id0_6a == 0x6A) {
+      detectedAddr = 0x6A;
+      Serial.print(F("[INIT] Found LSM6DS3 on Wire at 0x6A (WHO_AM_I = 0x"));
+      Serial.print(id0_6a, HEX);
+      Serial.println(F(")"));
+    } else if (id0_6b == 0x69 || id0_6b == 0x6A) {
+      detectedAddr = 0x6B;
+      Serial.print(F("[INIT] Found LSM6DS3 on Wire at 0x6B (WHO_AM_I = 0x"));
+      Serial.print(id0_6b, HEX);
+      Serial.println(F(")"));
+    }
+  }
+
+  if (detectedAddr != 0) {
+    Serial.println(F("[INIT] LSM6DS3 I2C address confirmed."));
+  } else {
+    Serial.println(F("[WARN] Direct I2C probe did not get 0x69/0x6A. Will attempt default begin..."));
+  }
+
+  // Configure IMU settings
+  imu.settings.accelSampleRate = 104; // 104Hz ODR
   imu.settings.accelRange = 4;        // +/- 4g range
-  imu.settings.gyroSampleRate = 104;
+  imu.settings.gyroSampleRate = 104;  // 104Hz ODR
   imu.settings.gyroRange = 2000;      // +/- 2000 dps range
 
-  if (imu.begin() != 0) {
-    Serial.println(F("FAILED!"));
-    Serial.println(F("[FATAL] LSM6DS3 IMU communication failed. Check I2C address."));
+  bool imuOk = false;
+  for (int attempt = 1; attempt <= 4; attempt++) {
+    Serial.print(F("[INIT] Initializing LSM6DS3 IMU driver (attempt "));
+    Serial.print(attempt);
+    Serial.print(F("/4)... "));
+    if (imu.begin() == 0) {
+      imuOk = true;
+      Serial.println(F("OK!"));
+      break;
+    }
+    Serial.println(F("retrying in 50ms..."));
+    delay(50);
+  }
+
+  if (!imuOk) {
+    Serial.println(F("[FATAL] LSM6DS3 IMU communication failed."));
+#if !defined(TARGET_SEEED_XIAO_NRF52840_SENSE) && !defined(TARGET_SEEED_XIAO_NRF52840_SENSE_PLUS)
+    Serial.println(F("[FATAL NOTE] Please verify in Tools > Board that 'Seeed XIAO nRF52840 Sense' (with Sense) is selected!"));
+#endif
     while (1) delay(500);
   }
-  Serial.println(F("OK!"));
 
   // 4. Initialize Madgwick filter for 100Hz rate
   filter.init(100.0f, 0.12f);
