@@ -1,6 +1,6 @@
 /**
  * @file edge_firmware.ino
- * @brief "edge-it" Figure Skating Telemetry System - Phase 1: Core Firmware
+ * @brief "edge-it" Figure Skating Telemetry System - Phase 1 & 2: Sensors, Storage & BLE Sync
  * @target Seeed Studio XIAO nRF52840 Sense
  * 
  * Capabilities:
@@ -9,10 +9,17 @@
  * - 6-DoF Madgwick sensor fusion filter for real-time edge angle (Roll)
  * - 2MB Onboard QSPI NOR Flash storage via Adafruit_SPIFlash + FatFS (SdFat)
  * - 8-byte packed binary struct persistence with 256-byte (32-record) RAM page buffer
- * - Interactive USB Serial CLI for Functional Test 1
+ * - BLE UART Server (Nordic UART Service) via Bluefruit library
+ * - Event-Driven & Ping-Pong synchronization protocol:
+ *     * PING  -> PONG:<millis>
+ *     * START -> ACK_START (starts 100Hz logging to clean telemetry.bin)
+ *     * STOP  -> ACK_STOP <record_count> (flushes RAM buffer & safely closes file)
+ * - Status LED indicator (Blinks when advertising, solid ON when connected, OFF when logging)
+ * - Interactive USB Serial CLI for debugging and data verification
  */
 
 #include <Arduino.h>
+#include <bluefruit.h>
 #include <Wire.h>
 #include <LSM6DS3.h>
 #include <SPI.h>
@@ -50,7 +57,6 @@ Adafruit_SPIFlash flash(&flashTransport);
 FatVolume fatfs;
 
 // Explicit device definition for Puya P25Q16H (2MB QSPI Flash on XIAO nRF52840 Sense)
-// Used as fallback if default JEDEC lookup requires it
 SPIFlash_Device_t const p25q16h = {
   .total_size = (1UL << 21), // 2 MiB = 2,097,152 bytes
   .start_up_time_us = 10000,
@@ -191,7 +197,17 @@ public:
 MadgwickFilter filter;
 
 // =============================================================================
-// 4. APPLICATION STATE & TIMING
+// 4. BLE UART SERVICE & BLUEFRUIT STACK
+// =============================================================================
+BLEUart bleuart;
+
+// Forward declarations
+void startAdv(void);
+void connect_callback(uint16_t conn_handle);
+void disconnect_callback(uint16_t conn_handle, uint8_t reason);
+
+// =============================================================================
+// 5. APPLICATION STATE & TIMING
 // =============================================================================
 enum AppState {
   STATE_IDLE,
@@ -203,11 +219,15 @@ AppState currentState = STATE_IDLE;
 uint32_t lastSampleMicros = 0;
 uint32_t lastStreamMillis = 0;
 uint32_t recordStartMillis = 0;
-uint32_t recordDurationMillis = 10000; // 10 seconds default test recording
+uint32_t recordDurationMillis = 0; // 0 = continuous until STOP command
 uint32_t totalRecordsWritten = 0;
 
+// BLE RX Line Buffer
+char bleRxBuffer[64];
+uint8_t bleRxIndex = 0;
+
 // =============================================================================
-// 5. HELPER FUNCTIONS
+// 6. HELPER FUNCTIONS
 // =============================================================================
 
 // Explicitly power on onboard LSM6DS3TR-C (connected to P1.08 / 6D_PWR)
@@ -269,11 +289,12 @@ bool formatFlash() {
 
 void printMenu() {
   Serial.println(F("\n=================================================="));
-  Serial.println(F("      edge-it Telemetry CLI (Phase 1 Test)       "));
+  Serial.println(F("      edge-it Telemetry CLI (Phase 1 & 2)         "));
   Serial.println(F("=================================================="));
+  Serial.println(F(" BLE Status: Advertising as 'edge-it' (NUS UART)"));
   Serial.println(F(" [s] Toggle live IMU stream (Roll angle)"));
   Serial.println(F(" [c] Calibrate Gyro (hold board motionless for 2s)"));
-  Serial.println(F(" [r] Record 10s test to QSPI Flash (100Hz binary)"));
+  Serial.println(F(" [r] Record 10s test to QSPI Flash (manual test)"));
   Serial.println(F(" [d] Dump and verify binary data from QSPI Flash"));
   Serial.println(F(" [i] Inspect Flash hardware & filesystem info"));
   Serial.println(F(" [f] Format QSPI Flash (erases FatFS)"));
@@ -325,20 +346,20 @@ void flushRamBuffer() {
   }
 }
 
-void startRecording(uint32_t durationMs = 10000) {
+void startRecording(uint32_t durationMs = 0) {
   if (!isCalibrated) {
-    Serial.println(F("\n[WARN] Gyro is not calibrated. Calibrating now for best accuracy..."));
+    Serial.println(F("\n[WARN] Gyro uncalibrated. Running quick calibration..."));
     calibrateGyro();
   }
 
-  // Remove existing file for clean benchmark
+  // Remove existing file for a fresh synchronized recording session
   if (fatfs.exists(TELEMETRY_FILENAME)) {
     fatfs.remove(TELEMETRY_FILENAME);
   }
 
   logFile = fatfs.open(TELEMETRY_FILENAME, FILE_WRITE);
   if (!logFile.isOpen()) {
-    Serial.println(F("\n[ERROR] Failed to open telemetry file for writing!"));
+    Serial.println(F("\n[ERROR] Failed to open telemetry.bin for writing!"));
     return;
   }
 
@@ -348,8 +369,16 @@ void startRecording(uint32_t durationMs = 10000) {
   recordStartMillis = millis();
   currentState = STATE_RECORDING;
 
-  Serial.println(F("\n>>> RECORDING STARTED: Logging 100Hz to QSPI Flash <<<"));
-  Serial.println(F("Tilt the board to test angle capture. 10s countdown..."));
+  // Reset 100Hz timing reference so flash open/remove overhead doesn't cause a catch-up burst
+  lastSampleMicros = micros();
+
+  Serial.print(F("\n>>> RECORDING STARTED: Logging 100Hz to QSPI Flash ("));
+  if (durationMs > 0) {
+    Serial.print(durationMs / 1000);
+    Serial.println(F("s timed test) <<<"));
+  } else {
+    Serial.println(F("continuous until STOP) <<<"));
+  }
 }
 
 void stopRecording() {
@@ -363,7 +392,6 @@ void stopRecording() {
     Serial.println(F("\n>>> RECORDING COMPLETE <<<"));
     Serial.print(F("Total records saved: ")); Serial.println(totalRecordsWritten);
     Serial.print(F("Total data size: ")); Serial.print(totalRecordsWritten * sizeof(TelemetryRecord)); Serial.println(F(" bytes"));
-    Serial.println(F("Enter 'd' to dump and verify the recorded binary structs."));
     Serial.print(F("Command > "));
   }
 }
@@ -374,7 +402,7 @@ void dumpAndVerifyFlash() {
   Serial.println(F("=================================================="));
 
   if (!fatfs.exists(TELEMETRY_FILENAME)) {
-    Serial.println(F("[ERROR] No telemetry file found. Run 'r' first!"));
+    Serial.println(F("[ERROR] No telemetry file found. Run 'r' or BLE 'START' first!"));
     Serial.print(F("Command > "));
     return;
   }
@@ -417,7 +445,7 @@ void dumpAndVerifyFlash() {
     if (record.angle < minAngle) minAngle = record.angle;
     if (record.angle > maxAngle) maxAngle = record.angle;
 
-    // Print first 20 records, and periodic samples thereafter to keep Serial Monitor responsive
+    // Print first 20 records, and periodic samples thereafter
     if (count < 20 || count % 50 == 0 || count >= expectedRecords - 5) {
       char buf[80];
       snprintf(buf, sizeof(buf), " %5u | %14lu | %10ld | %16.2f", 
@@ -467,19 +495,154 @@ void inspectFlash() {
   Serial.print(F("Command > "));
 }
 
+// Visual status LED management
+void updateLeds() {
+  if (currentState == STATE_RECORDING) {
+    // Turn LED OFF while logging to save battery & avoid noise
+    digitalWrite(LED_BLUE, HIGH); // Active LOW -> HIGH turns OFF
+  } else if (Bluefruit.connected()) {
+    // Solid ON when BLE is connected
+    digitalWrite(LED_BLUE, LOW);  // Active LOW -> LOW turns ON
+  } else {
+    // Blink at 2Hz when advertising
+    uint32_t now = millis();
+    if ((now / 250) % 2 == 0) {
+      digitalWrite(LED_BLUE, LOW);  // ON
+    } else {
+      digitalWrite(LED_BLUE, HIGH); // OFF
+    }
+  }
+}
+
 // =============================================================================
-// 6. SETUP & ARDUINO INITIALIZATION
+// 7. BLE PROTOCOL & DISPATCHER
+// =============================================================================
+
+void processBleCommand(const char* cmd) {
+  // Trim leading whitespace
+  while (*cmd == ' ' || *cmd == '\t') cmd++;
+
+  if (strcasecmp(cmd, "PING") == 0) {
+    uint32_t now = millis();
+    char rsp[48];
+    int len = snprintf(rsp, sizeof(rsp), "PONG:%lu\n", (unsigned long)now);
+    bleuart.write((const uint8_t*)rsp, len);
+
+    Serial.print(F("[BLE RX] PING -> [BLE TX] "));
+    Serial.print(rsp);
+  }
+  else if (strcasecmp(cmd, "START") == 0) {
+    Serial.println(F("[BLE RX] START -> Beginning 100Hz recording to QSPI Flash"));
+    startRecording(0); // 0 = continuous until STOP command
+
+    const char* rsp = "ACK_START\n";
+    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+    Serial.print(F("[BLE TX] "));
+    Serial.print(rsp);
+  }
+  else if (strcasecmp(cmd, "STOP") == 0) {
+    Serial.println(F("[BLE RX] STOP -> Halting recording and closing file"));
+    stopRecording();
+
+    char rsp[48];
+    int len = snprintf(rsp, sizeof(rsp), "ACK_STOP %lu\n", (unsigned long)totalRecordsWritten);
+    bleuart.write((const uint8_t*)rsp, len);
+
+    Serial.print(F("[BLE TX] "));
+    Serial.print(rsp);
+  }
+  else {
+    Serial.print(F("[BLE RX UNKNOWN] '"));
+    Serial.print(cmd);
+    Serial.println(F("'"));
+    const char* rsp = "ERR_UNKNOWN_CMD\n";
+    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+  }
+}
+
+void handleBleRx() {
+  while (bleuart.available()) {
+    char c = (char)bleuart.read();
+    if (c == '\n' || c == '\r') {
+      if (bleRxIndex > 0) {
+        bleRxBuffer[bleRxIndex] = '\0';
+        processBleCommand(bleRxBuffer);
+        bleRxIndex = 0;
+      }
+    } else {
+      if (bleRxIndex < sizeof(bleRxBuffer) - 1) {
+        bleRxBuffer[bleRxIndex++] = c;
+      }
+    }
+  }
+
+  // Also process if characters were sent without a trailing newline (standard in nRF Connect)
+  if (bleRxIndex > 0 && !bleuart.available()) {
+    bleRxBuffer[bleRxIndex] = '\0';
+    processBleCommand(bleRxBuffer);
+    bleRxIndex = 0;
+  }
+}
+
+void startAdv(void) {
+  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
+  Bluefruit.Advertising.addTxPower();
+  Bluefruit.Advertising.addService(bleuart);
+  Bluefruit.ScanResponse.addName();
+
+  Bluefruit.Advertising.restartOnDisconnect(true);
+  Bluefruit.Advertising.setInterval(32, 244);    // in unit of 0.625 ms (20ms to 152.5ms)
+  Bluefruit.Advertising.setFastTimeout(30);      // 30 seconds in fast advertising
+  Bluefruit.Advertising.start(0);                // 0 = advertise continuously
+}
+
+void connect_callback(uint16_t conn_handle) {
+  BLEConnection* conn = Bluefruit.Connection(conn_handle);
+  char central_name[32] = { 0 };
+  if (conn) {
+    conn->getPeerName(central_name, sizeof(central_name));
+  }
+
+  Serial.print(F("\n[BLE] Connected to peer: "));
+  Serial.println(central_name[0] ? central_name : "Unknown Central");
+  Serial.print(F("Command > "));
+}
+
+void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
+  (void) conn_handle;
+  (void) reason;
+
+  Serial.println(F("\n[BLE] Disconnected from peer. Restarting advertising..."));
+  
+  // If recording was active, safely stop and save data
+  if (currentState == STATE_RECORDING) {
+    Serial.println(F("[BLE] Stopping active recording due to disconnect."));
+    stopRecording();
+  }
+  Serial.print(F("Command > "));
+}
+
+// =============================================================================
+// 8. SETUP & ARDUINO INITIALIZATION
 // =============================================================================
 void setup() {
   Serial.begin(115200);
 
-  // Wait up to 3 seconds for USB Serial to open (non-blocking if powered by battery)
+  // Initialize status LED pins
+  pinMode(LED_BLUE, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  digitalWrite(LED_BLUE, HIGH);  // Active low -> OFF
+  digitalWrite(LED_RED, HIGH);   // Active low -> OFF
+  digitalWrite(LED_GREEN, HIGH); // Active low -> OFF
+
+  // Wait up to 3 seconds for USB Serial to open (non-blocking if battery powered)
   uint32_t startWait = millis();
   while (!Serial && (millis() - startWait < 3000));
 
   delay(200);
   Serial.println(F("\n\n=================================================="));
-  Serial.println(F("    edge-it Telemetry - Phase 1 Bootstrapping     "));
+  Serial.println(F("  edge-it Telemetry - Phase 2: BLE & Sensors      "));
   Serial.println(F("=================================================="));
 
 #if !defined(TARGET_SEEED_XIAO_NRF52840_SENSE) && !defined(TARGET_SEEED_XIAO_NRF52840_SENSE_PLUS)
@@ -492,9 +655,7 @@ void setup() {
   if (!flash.begin(&p25q16h) && !flash.begin()) {
     Serial.println(F("FAILED!"));
     Serial.println(F("[FATAL] Could not initialize QSPI Flash. Check hardware."));
-    while (1) {
-      delay(500);
-    }
+    while (1) delay(500);
   }
   Serial.println(F("OK!"));
   Serial.print(F("[INIT] Flash JEDEC ID: 0x")); Serial.println(flash.getJEDECID(), HEX);
@@ -521,46 +682,6 @@ void setup() {
 #endif
   Wire.begin();
 
-  // I2C Diagnostic Probe
-  uint8_t detectedAddr = 0;
-#if WIRE_INTERFACES_COUNT > 1
-  uint8_t id1_6a = probeI2C(Wire1, 0x6A);
-  uint8_t id1_6b = probeI2C(Wire1, 0x6B);
-  if (id1_6a == 0x69 || id1_6a == 0x6A) {
-    detectedAddr = 0x6A;
-    Serial.print(F("[INIT] Found LSM6DS3 on Wire1 at 0x6A (WHO_AM_I = 0x"));
-    Serial.print(id1_6a, HEX);
-    Serial.println(F(")"));
-  } else if (id1_6b == 0x69 || id1_6b == 0x6A) {
-    detectedAddr = 0x6B;
-    Serial.print(F("[INIT] Found LSM6DS3 on Wire1 at 0x6B (WHO_AM_I = 0x"));
-    Serial.print(id1_6b, HEX);
-    Serial.println(F(")"));
-  }
-#endif
-
-  if (detectedAddr == 0) {
-    uint8_t id0_6a = probeI2C(Wire, 0x6A);
-    uint8_t id0_6b = probeI2C(Wire, 0x6B);
-    if (id0_6a == 0x69 || id0_6a == 0x6A) {
-      detectedAddr = 0x6A;
-      Serial.print(F("[INIT] Found LSM6DS3 on Wire at 0x6A (WHO_AM_I = 0x"));
-      Serial.print(id0_6a, HEX);
-      Serial.println(F(")"));
-    } else if (id0_6b == 0x69 || id0_6b == 0x6A) {
-      detectedAddr = 0x6B;
-      Serial.print(F("[INIT] Found LSM6DS3 on Wire at 0x6B (WHO_AM_I = 0x"));
-      Serial.print(id0_6b, HEX);
-      Serial.println(F(")"));
-    }
-  }
-
-  if (detectedAddr != 0) {
-    Serial.println(F("[INIT] LSM6DS3 I2C address confirmed."));
-  } else {
-    Serial.println(F("[WARN] Direct I2C probe did not get 0x69/0x6A. Will attempt default begin..."));
-  }
-
   // Configure IMU settings
   imu.settings.accelSampleRate = 104; // 104Hz ODR
   imu.settings.accelRange = 4;        // +/- 4g range
@@ -583,9 +704,6 @@ void setup() {
 
   if (!imuOk) {
     Serial.println(F("[FATAL] LSM6DS3 IMU communication failed."));
-#if !defined(TARGET_SEEED_XIAO_NRF52840_SENSE) && !defined(TARGET_SEEED_XIAO_NRF52840_SENSE_PLUS)
-    Serial.println(F("[FATAL NOTE] Please verify in Tools > Board that 'Seeed XIAO nRF52840 Sense' (with Sense) is selected!"));
-#endif
     while (1) delay(500);
   }
 
@@ -595,6 +713,25 @@ void setup() {
   // 5. Run automatic gyro zero calibration
   calibrateGyro();
 
+  // 6. Initialize Bluefruit BLE Stack
+  Serial.print(F("[INIT] Initializing Bluefruit BLE Stack... "));
+  Bluefruit.autoConnLed(false); // Manual LED control
+  Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
+  Bluefruit.begin();
+  Bluefruit.setTxPower(4);      // +4 dBm TX power
+  Bluefruit.setName("edge-it");
+
+  Bluefruit.Periph.setConnectCallback(connect_callback);
+  Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
+
+  // Initialize Nordic UART Service (NUS)
+  bleuart.begin();
+
+  // Start advertising
+  startAdv();
+  Serial.println(F("OK!"));
+  Serial.println(F("[BLE] Advertising as 'edge-it' (Nordic UART Service)"));
+
   // Print CLI command menu
   printMenu();
 
@@ -602,79 +739,88 @@ void setup() {
 }
 
 // =============================================================================
-// 7. MAIN DETERMINISTIC LOOP
+// 9. MAIN DETERMINISTIC LOOP
 // =============================================================================
 void loop() {
+  // Update status LEDs
+  updateLeds();
+
+  // Handle incoming BLE UART commands
+  handleBleRx();
+
   // Check for incoming USB Serial CLI commands
   if (Serial.available()) {
-    char cmd = Serial.read();
-    // Flush extra newline/cr characters
-    while (Serial.available() && (Serial.peek() == '\r' || Serial.peek() == '\n')) {
-      Serial.read();
-    }
+    String line = Serial.readStringUntil('\n');
+    line.trim();
 
-    switch (cmd) {
-      case 's':
-      case 'S':
-        if (currentState == STATE_STREAMING) {
-          currentState = STATE_IDLE;
-          Serial.println(F("\n[STREAM] Live IMU stream stopped."));
-          Serial.print(F("Command > "));
-        } else if (currentState == STATE_IDLE) {
-          currentState = STATE_STREAMING;
-          Serial.println(F("\n[STREAM] Live Edge Roll Angle Stream (20Hz display, 100Hz fusion)"));
-          Serial.println(F("Tilt the board to observe angle. Press 's' to stop."));
-          Serial.println(F("--------------------------------------------------"));
-          Serial.println(F(" Roll (deg) | Pitch (deg) | Accel X, Y, Z (g)"));
-          Serial.println(F("--------------------------------------------------"));
-        }
-        break;
+    if (line.equalsIgnoreCase("PING") || line.equalsIgnoreCase("START") || line.equalsIgnoreCase("STOP")) {
+      Serial.print(F("[SERIAL CLI] Received command: "));
+      Serial.println(line);
+      processBleCommand(line.c_str());
+    } else if (line.length() >= 1) {
+      char cmd = line.charAt(0);
+      switch (cmd) {
+        case 's':
+        case 'S':
+          if (currentState == STATE_STREAMING) {
+            currentState = STATE_IDLE;
+            Serial.println(F("\n[STREAM] Live IMU stream stopped."));
+            Serial.print(F("Command > "));
+          } else if (currentState == STATE_IDLE) {
+            currentState = STATE_STREAMING;
+            Serial.println(F("\n[STREAM] Live Edge Roll Angle Stream (20Hz display, 100Hz fusion)"));
+            Serial.println(F("Tilt the board to observe angle. Press 's' to stop."));
+            Serial.println(F("--------------------------------------------------"));
+            Serial.println(F(" Roll (deg) | Pitch (deg) | Accel X, Y, Z (g)"));
+            Serial.println(F("--------------------------------------------------"));
+          }
+          break;
 
-      case 'c':
-      case 'C':
-        if (currentState == STATE_IDLE) {
-          calibrateGyro();
-        }
-        break;
+        case 'c':
+        case 'C':
+          if (currentState == STATE_IDLE) {
+            calibrateGyro();
+          }
+          break;
 
-      case 'r':
-      case 'R':
-        if (currentState == STATE_IDLE) {
-          startRecording(10000); // Record for 10 seconds
-        }
-        break;
+        case 'r':
+        case 'R':
+          if (currentState == STATE_IDLE) {
+            startRecording(10000); // Record for 10 seconds (manual test)
+          }
+          break;
 
-      case 'd':
-      case 'D':
-        if (currentState == STATE_IDLE) {
-          dumpAndVerifyFlash();
-        }
-        break;
+        case 'd':
+        case 'D':
+          if (currentState == STATE_IDLE) {
+            dumpAndVerifyFlash();
+          }
+          break;
 
-      case 'i':
-      case 'I':
-        if (currentState == STATE_IDLE) {
-          inspectFlash();
-        }
-        break;
+        case 'i':
+        case 'I':
+          if (currentState == STATE_IDLE) {
+            inspectFlash();
+          }
+          break;
 
-      case 'f':
-      case 'F':
-        if (currentState == STATE_IDLE) {
-          formatFlash();
-          Serial.print(F("Command > "));
-        }
-        break;
+        case 'f':
+        case 'F':
+          if (currentState == STATE_IDLE) {
+            formatFlash();
+            Serial.print(F("Command > "));
+          }
+          break;
 
-      case '?':
-      case 'h':
-      case 'H':
-        printMenu();
-        break;
+        case '?':
+        case 'h':
+        case 'H':
+          printMenu();
+          break;
 
-      default:
-        // Ignore unrecognized whitespace
-        break;
+        default:
+          break;
+      }
     }
   }
 
@@ -683,7 +829,11 @@ void loop() {
   // ---------------------------------------------------------------------------
   uint32_t currentMicros = micros();
   if (currentMicros - lastSampleMicros >= 10000) {
-    lastSampleMicros += 10000;
+    if (currentMicros - lastSampleMicros >= 20000) {
+      lastSampleMicros = currentMicros;
+    } else {
+      lastSampleMicros += 10000;
+    }
 
     // Read Raw Sensors
     float ax = imu.readFloatAccelX();
@@ -721,8 +871,8 @@ void loop() {
         flushRamBuffer();
       }
 
-      // Check if 10-second test duration has elapsed
-      if (nowMs - recordStartMillis >= recordDurationMillis) {
+      // Check if timed recording duration has elapsed (if non-zero)
+      if (recordDurationMillis > 0 && (nowMs - recordStartMillis >= recordDurationMillis)) {
         stopRecording();
       }
     }
