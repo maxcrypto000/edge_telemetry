@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="external_movies" path="Movies" />
+    <external-files-path name="external_docs" path="Documents" />
+    <external-files-path name="external_all" path="." />
+    <files-path name="internal_files" path="." />
+</paths>
+

@@ -621,6 +621,38 @@ void processBleCommand(const char* cmd) {
     Serial.println(F("[BLE RX] DUMP -> Streaming binary telemetry to central"));
     dumpOverBle();
   }
+  else if (strcasecmp(cmd, "CALIBRATE") == 0) {
+    Serial.println(F("[BLE RX] CALIBRATE -> Running Gyro calibration & filter reset"));
+    calibrateGyro();
+    filter.init(100.0f, 0.12f);
+
+    const char* rsp = "ACK_CALIBRATE\n";
+    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+    Serial.print(F("[BLE TX] "));
+    Serial.print(rsp);
+  }
+  else if (strcasecmp(cmd, "STANDBY") == 0) {
+    Serial.println(F("[BLE RX] STANDBY -> Entering System OFF deep sleep (~2uA)"));
+    const char* rsp = "ACK_STANDBY\n";
+    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+    bleuart.flush();
+    delay(100);
+
+    // Power off IMU
+    digitalWrite(PIN_LSM6DS3TR_C_POWER, LOW);
+
+    // Turn off LEDs (active LOW -> HIGH is OFF)
+    digitalWrite(LED_BLUE, HIGH);
+    digitalWrite(LED_RED, HIGH);
+    digitalWrite(LED_GREEN, HIGH);
+
+    // Disconnect BLE
+    Bluefruit.disconnect(Bluefruit.connHandle());
+    delay(100);
+
+    // System OFF deep sleep (wakes on RESET button or USB)
+    sd_power_system_off();
+  }
   else if (strcasecmp(cmd, "DISCONNECT") == 0) {
     Serial.println(F("[BLE RX] DISCONNECT -> Terminating BLE connection from peripheral"));
     const char* rsp = "ACK_DISCONNECT\n";

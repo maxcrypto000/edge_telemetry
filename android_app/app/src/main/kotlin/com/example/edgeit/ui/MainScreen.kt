@@ -65,6 +65,11 @@ fun MainScreen(
     var isWaitingForAck by remember { mutableStateOf(false) }
     var permissionsGranted by remember { mutableStateOf(false) }
 
+    // Calibration & Standby Dialog states
+    var showCalibrateDialog by remember { mutableStateOf(false) }
+    var isCalibrating by remember { mutableStateOf(false) }
+    var showStandbyDialog by remember { mutableStateOf(false) }
+
     // Session synchronization tracking
     var videoStartEpochMs by remember { mutableLongStateOf(0L) }
     var lastRecordedVideoFile by remember { mutableStateOf<File?>(null) }
@@ -136,6 +141,12 @@ fun MainScreen(
 
         bleManager.onAckStopReceived = { recordsCount ->
             bleManager.addLog("[SUMMARY] Session complete. $recordsCount IMU records on skate flash.")
+        }
+
+        bleManager.onCalibrateCompleted = {
+            isCalibrating = false
+            showCalibrateDialog = false
+            bleManager.addLog("[CALIBRATION] Sensor gyro biases zeroed and filter reset!")
         }
 
         bleManager.onDumpCompleted = { bytes ->
@@ -235,7 +246,7 @@ fun MainScreen(
                     )
                 }
 
-                // Connect / Disconnect / Reset Action Buttons
+                // Connect / Disconnect / Standby / Reset Action Buttons
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (connectionState) {
                         is BleConnectionState.Connected -> {
@@ -246,9 +257,19 @@ fun MainScreen(
                                 modifier = Modifier.height(28.dp),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Disconnect", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                Text("Disconnect", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Button(
+                                onClick = { showStandbyDialog = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5E35B1)),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("Sleep 🌙", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                            }
+                            Spacer(modifier = Modifier.width(3.dp))
                             Button(
                                 onClick = { bleManager.forceReset() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
@@ -256,7 +277,7 @@ fun MainScreen(
                                 modifier = Modifier.height(28.dp),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
-                                Text("Reset", fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                Text("Reset", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
                             }
                         }
                         is BleConnectionState.Scanning, is BleConnectionState.Connecting -> {
@@ -302,7 +323,7 @@ fun MainScreen(
                         .fillMaxWidth()
                         .padding(top = 6.dp)
                         .background(Color(0xCC1A1A1A), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -315,7 +336,7 @@ fun MainScreen(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (isSynced) "Synced (${lastRtt ?: 0}ms)" else "Clock Not Synced",
+                            text = if (isSynced) "Synced (${lastRtt ?: 0}ms)" else "Not Synced",
                             color = if (isSynced) Color(0xFF81C784) else Color(0xFFFFB74D),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -336,7 +357,7 @@ fun MainScreen(
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = if (skateSide == SkateSide.RIGHT) "Right Skate" else "Left Skate",
+                                text = if (skateSide == SkateSide.RIGHT) "Right" else "Left",
                                 color = Color(0xFF80D8FF),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -345,11 +366,24 @@ fun MainScreen(
                             )
                         }
 
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+
+                        // Calibrate Sensor Button
+                        Button(
+                            onClick = { showCalibrateDialog = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.height(26.dp),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text("Calibrate 🎯", fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                        }
+
+                        Spacer(modifier = Modifier.width(4.dp))
 
                         Button(
                             onClick = { bleManager.syncClock() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF26A69A)),
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                             modifier = Modifier.height(26.dp),
                             shape = RoundedCornerShape(6.dp)
@@ -619,6 +653,79 @@ fun MainScreen(
                     }
                 }
             }
+        }
+
+        // 5. Sensor Calibration Dialog
+        if (showCalibrateDialog) {
+            AlertDialog(
+                onDismissRequest = { if (!isCalibrating) showCalibrateDialog = false },
+                title = { Text("Recalibrate IMU Sensor", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column {
+                        Text(
+                            text = "Keep the skate blade completely still on flat ice during calibration (takes ~2 seconds).",
+                            fontSize = 13.sp
+                        )
+                        if (isCalibrating) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(color = Color(0xFF00E676), modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Zeroing gyro biases on skate...", fontSize = 12.sp, color = Color(0xFF00E676))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            isCalibrating = true
+                            bleManager.sendCalibrate()
+                        },
+                        enabled = !isCalibrating,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676))
+                    ) {
+                        Text("Calibrate Now", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    if (!isCalibrating) {
+                        TextButton(onClick = { showCalibrateDialog = false }) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            )
+        }
+
+        // 6. Deep Sleep / Standby Dialog
+        if (showStandbyDialog) {
+            AlertDialog(
+                onDismissRequest = { showStandbyDialog = false },
+                title = { Text("Put Skate in Standby?", fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        text = "The XIAO board will enter Deep Sleep (System OFF), drawing only ~2µA so the battery will not discharge in your skate bag.\n\nTo wake it up when you skate again, press the physical RESET button on the board.",
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showStandbyDialog = false
+                            bleManager.sendStandby()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5E35B1))
+                    ) {
+                        Text("Enter Deep Sleep 🌙", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showStandbyDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

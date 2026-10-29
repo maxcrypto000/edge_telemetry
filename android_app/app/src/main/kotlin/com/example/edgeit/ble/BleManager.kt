@@ -431,6 +431,16 @@ class BleManager(private val context: Context) {
             text.startsWith("ACK_DISCONNECT") -> {
                 addLog("[EVENT] Skate ACK_DISCONNECT received")
             }
+            text.startsWith("ACK_CALIBRATE") -> {
+                addLog("[EVENT] Skate IMU Recalibration Complete! Gyro zeroed.")
+                CoroutineScope(Dispatchers.Main).launch {
+                    onCalibrateCompleted?.invoke()
+                }
+            }
+            text.startsWith("ACK_STANDBY") -> {
+                addLog("[EVENT] Skate entered Deep Sleep (System OFF). Wakes on RESET button.")
+                disconnect()
+            }
         }
     }
 
@@ -481,6 +491,16 @@ class BleManager(private val context: Context) {
 
     fun sendStop() {
         sendCommand("STOP")
+    }
+
+    var onCalibrateCompleted: (() -> Unit)? = null
+
+    fun sendCalibrate() {
+        sendCommand("CALIBRATE")
+    }
+
+    fun sendStandby() {
+        sendCommand("STANDBY")
     }
 }
 
