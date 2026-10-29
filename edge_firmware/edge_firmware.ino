@@ -551,6 +551,13 @@ void processBleCommand(const char* cmd) {
     Serial.print(F("[BLE TX] "));
     Serial.print(rsp);
   }
+  else if (strcasecmp(cmd, "DISCONNECT") == 0) {
+    Serial.println(F("[BLE RX] DISCONNECT -> Terminating BLE connection from peripheral"));
+    const char* rsp = "ACK_DISCONNECT\n";
+    bleuart.write((const uint8_t*)rsp, strlen(rsp));
+    delay(20);
+    Bluefruit.disconnect(Bluefruit.connHandle());
+  }
   else {
     Serial.print(F("[BLE RX UNKNOWN] '"));
     Serial.print(cmd);
