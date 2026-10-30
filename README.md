@@ -314,11 +314,15 @@ com.example.edgeit
 ├── export
 │   └── ExportManager.kt     # Media3 Transformer hardware encoder & CSV generator
 └── ui
-    ├── MainScreen.kt        # Viewfinder, overflow menu, REC/STOP, download hub
-    └── PlayerScreen.kt      # ExoPlayer, SkateBladeGauge canvas, settings dialog
+    ├── MainScreen.kt        # Viewfinder, overflow menu, Gallery/REC/STOP controls, download hub
+    ├── GalleryScreen.kt     # Fullscreen session history, sync badge status, and deletion
+    └── PlayerScreen.kt      # ExoPlayer, SkateBladeGauge canvas, settings dialog (+250ms default)
 ```
 
 ### Key UI Features
+- **Session Gallery (`🖼️`)**: Located directly to the left of the `REC` button. Opens a dedicated fullscreen gallery listing all past skate videos with date, duration, file size, and synchronization badges (`🟢 Telemetry Synced` vs dimmed `⚪ No Telemetry Data`), with instant playback and session deletion.
+- **Seamless Screen Rotation**: Configured with `configChanges` to adapt fluidly between portrait and landscape without restarting the Activity, freezing CameraX, or dropping the BLE telemetry connection.
+- **+250ms Default Sync**: Preloads `+250ms` sync offset on video playback to compensate for figure skating camera ISP buffer latency, with full manual override in Settings (`⚙️`).
 - **Top Overflow Menu (`⋮`)**: Houses high-impact actions without cluttering the screen:
   - 🎯 **Calibrate Sensor (Zero Gyro)**: Instructs the skater to hold still, runs static gyro zeroing on ice.
   - 🌙 **Sleep Skate (Standby)**: Sends the board into Nordic System OFF deep sleep ($\sim 2\,\mu\text{A}$).

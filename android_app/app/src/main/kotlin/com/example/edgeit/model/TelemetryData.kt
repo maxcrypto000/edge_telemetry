@@ -1,6 +1,9 @@
 package com.example.edgeit.model
 
+import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -107,6 +110,74 @@ object TelemetryParser {
         }
 
         return list
+    }
+
+    fun saveSessionMetadata(
+        videoFile: File,
+        videoStartEpochMs: Long,
+        clockOffsetMs: Long,
+        recordCount: Int
+    ) {
+        val metaFile = File(videoFile.parentFile, videoFile.nameWithoutExtension + ".meta.json")
+        try {
+            val json = JSONObject().apply {
+                put("videoStartEpochMs", videoStartEpochMs)
+                put("clockOffsetMs", clockOffsetMs)
+                put("recordCount", recordCount)
+            }
+            metaFile.writeText(json.toString(2))
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    fun hasTelemetry(videoFile: File): Boolean {
+        val binFile = File(videoFile.parentFile, videoFile.nameWithoutExtension + ".bin")
+        return binFile.exists() && binFile.length() > 0
+    }
+
+    fun loadSession(videoFile: File): SessionTelemetry {
+        val baseName = videoFile.nameWithoutExtension
+        val binFile = File(videoFile.parentFile, "$baseName.bin")
+        val metaFile = File(videoFile.parentFile, "$baseName.meta.json")
+
+        var startEpoch = 0L
+        var clockOffset = 0L
+
+        if (metaFile.exists()) {
+            try {
+                val json = JSONObject(metaFile.readText())
+                startEpoch = json.optLong("videoStartEpochMs", 0L)
+                clockOffset = json.optLong("clockOffsetMs", 0L)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
+        // Fallback: extract timestamp from filename "edge_skate_<timestamp>"
+        if (startEpoch == 0L) {
+            val tsPart = baseName.removePrefix("edge_skate_")
+            startEpoch = tsPart.toLongOrNull() ?: videoFile.lastModified()
+        }
+
+        val points = if (binFile.exists() && binFile.length() > 0) {
+            try {
+                val bytes = binFile.readBytes()
+                parseBinary(bytes, clockOffset, startEpoch)
+            } catch (e: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        return SessionTelemetry(
+            videoFile = videoFile,
+            binFile = binFile,
+            videoStartEpochMs = startEpoch,
+            clockOffsetMs = clockOffset,
+            points = points
+        )
     }
 }
 

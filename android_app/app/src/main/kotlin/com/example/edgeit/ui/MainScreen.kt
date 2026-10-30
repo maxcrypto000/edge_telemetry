@@ -76,6 +76,8 @@ fun MainScreen(
     var lastRecordedVideoFile by remember { mutableStateOf<File?>(null) }
     var activePlaybackSession by remember { mutableStateOf<SessionTelemetry?>(null) }
     var skateSide by remember { mutableStateOf(SkateSide.RIGHT) }
+    var isGalleryOpen by remember { mutableStateOf(false) }
+    var openedPlaybackFromGallery by remember { mutableStateOf(false) }
 
     val previewView = remember { PreviewView(context) }
 
@@ -158,6 +160,7 @@ fun MainScreen(
                 try {
                     FileOutputStream(binFile).use { it.write(bytes) }
                     val points = TelemetryParser.parseBinary(bytes, offset, videoStartEpochMs)
+                    TelemetryParser.saveSessionMetadata(vFile, videoStartEpochMs, offset, points.size)
                     bleManager.addLog("[SYNC] Parsed ${points.size} telemetry points synced with video!")
                     val session = SessionTelemetry(
                         videoFile = vFile,
@@ -184,7 +187,21 @@ fun MainScreen(
             initialSkateSide = skateSide,
             onClose = {
                 activePlaybackSession = null
-                bleManager.resetDumpState()
+                if (!openedPlaybackFromGallery) {
+                    bleManager.resetDumpState()
+                }
+                openedPlaybackFromGallery = false
+            }
+        )
+        return
+    }
+
+    if (isGalleryOpen) {
+        GalleryScreen(
+            onClose = { isGalleryOpen = false },
+            onSelectSession = { session ->
+                openedPlaybackFromGallery = true
+                activePlaybackSession = session
             }
         )
         return
@@ -633,37 +650,66 @@ fun MainScreen(
                     }
                 }
                 else -> {
-                    // Idle state: REC Button
+                    // Idle state: Gallery Button (Left) + REC Button (Center)
                     val isConnected = connectionState is BleConnectionState.Connected
-                    Button(
-                        onClick = {
-                            if (!isConnected) {
-                                bleManager.addLog("Connect to 'edge-it' before recording!")
-                            } else {
-                                // Dismiss previous session banner on new REC
-                                lastRecordedVideoFile = null
-                                bleManager.resetDumpState()
-
-                                isWaitingForAck = true
-                                bleManager.addLog("[USER] REC clicked -> Sent START via BLE")
-                                bleManager.sendStart()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isConnected) Color(0xFFE53935) else Color(0xFF757575)
-                        ),
-                        shape = CircleShape,
+                    Row(
                         modifier = Modifier
-                            .size(76.dp)
-                            .border(3.dp, Color.White, CircleShape),
-                        contentPadding = PaddingValues(0.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
-                        Text(
-                            text = "REC",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = Color.White
-                        )
+                        // Gallery Button (Left)
+                        Button(
+                            onClick = { isGalleryOpen = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC212121)),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .border(1.5.dp, Color(0x66FFFFFF), CircleShape),
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("🖼️", fontSize = 22.sp)
+                        }
+
+                        Spacer(modifier = Modifier.width(36.dp))
+
+                        // REC Button (Center)
+                        Button(
+                            onClick = {
+                                if (!isConnected) {
+                                    bleManager.addLog("Connect to 'edge-it' before recording!")
+                                } else {
+                                    // Dismiss previous session banner on new REC
+                                    lastRecordedVideoFile = null
+                                    bleManager.resetDumpState()
+
+                                    isWaitingForAck = true
+                                    bleManager.addLog("[USER] REC clicked -> Sent START via BLE")
+                                    bleManager.sendStart()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isConnected) Color(0xFFE53935) else Color(0xFF757575)
+                            ),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(76.dp)
+                                .border(3.dp, Color.White, CircleShape),
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(
+                                text = "REC",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(36.dp))
+
+                        // Equal-width spacer on right to ensure REC remains centered
+                        Spacer(modifier = Modifier.size(56.dp))
                     }
                 }
             }

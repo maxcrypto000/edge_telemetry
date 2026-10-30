@@ -74,8 +74,10 @@ fun PlayerScreen(
 
     var skateSide by remember { mutableStateOf(initialSkateSide) }
     var tareOffset by remember { mutableFloatStateOf(0f) }
-    var manualOffsetMs by remember { mutableLongStateOf(0L) }
+    var manualOffsetMs by remember { mutableLongStateOf(290L) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    val hasTelemetry = session.points.isNotEmpty()
 
     // Export state
     var showExportDialog by remember { mutableStateOf(false) }
@@ -160,8 +162,16 @@ fun PlayerScreen(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (manualOffsetMs != 0L) "Sync: ${if (manualOffsetMs > 0) "+" else ""}${manualOffsetMs}ms" else "Synced (0ms)",
-                        color = if (manualOffsetMs != 0L) Color(0xFFFFD54F) else Color(0xFF81C784),
+                        text = if (!hasTelemetry) {
+                            "Video Only"
+                        } else if (manualOffsetMs == 250L) {
+                            "Sync: +250ms (Default)"
+                        } else if (manualOffsetMs != 0L) {
+                            "Sync: ${if (manualOffsetMs > 0) "+" else ""}${manualOffsetMs}ms"
+                        } else {
+                            "Synced (0ms)"
+                        },
+                        color = if (!hasTelemetry) Color(0xFF90A4AE) else if (manualOffsetMs != 0L) Color(0xFFFFD54F) else Color(0xFF81C784),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
@@ -206,68 +216,84 @@ fun PlayerScreen(
                 .statusBarsPadding()
                 .padding(top = 50.dp, end = 12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .background(Color(0xD9101010), RoundedCornerShape(14.dp))
-                    .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(14.dp))
-                    .padding(10.dp)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
+            if (hasTelemetry) {
+                Box(
+                    modifier = Modifier
+                        .background(Color(0xD9101010), RoundedCornerShape(14.dp))
+                        .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(14.dp))
+                        .padding(10.dp)
                 ) {
-                    // Interactive Skate Blade Roll Gauge Canvas
-                    SkateBladeGauge(
-                        rollAngleDeg = netAngle,
-                        edgeType = edgeType,
-                        modifier = Modifier.size(110.dp, 80.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Numeric Angle Display
-                    val angleSign = if (netAngle > 0) "+" else ""
-                    Text(
-                        text = String.format(Locale.US, "%s%.1f°", angleSign, netAngle),
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-
-                    Spacer(modifier = Modifier.height(2.dp))
-
-                    // Edge Classification Badge
-                    val (edgeColor, edgeLabel) = when (edgeType) {
-                        EdgeType.INSIDE -> Pair(Color(0xFF00E676), "INSIDE EDGE")
-                        EdgeType.OUTSIDE -> Pair(Color(0xFFFF9100), "OUTSIDE EDGE")
-                        EdgeType.FLAT -> Pair(Color(0xFFE0E0E0), "FLAT")
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .background(edgeColor.copy(alpha = 0.2f), RoundedCornerShape(6.dp))
-                            .border(1.dp, edgeColor, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
                     ) {
+                        // Interactive Skate Blade Roll Gauge Canvas
+                        SkateBladeGauge(
+                            rollAngleDeg = netAngle,
+                            edgeType = edgeType,
+                            modifier = Modifier.size(110.dp, 80.dp)
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        // Numeric Angle Display
+                        val angleSign = if (netAngle > 0) "+" else ""
                         Text(
-                            text = edgeLabel,
-                            color = edgeColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Black,
+                            text = String.format(Locale.US, "%s%.1f°", angleSign, netAngle),
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
                             maxLines = 1,
                             softWrap = false
                         )
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        // Edge Classification Badge
+                        val (edgeColor, edgeLabel) = when (edgeType) {
+                            EdgeType.INSIDE -> Pair(Color(0xFF00E676), "INSIDE EDGE")
+                            EdgeType.OUTSIDE -> Pair(Color(0xFFFF9100), "OUTSIDE EDGE")
+                            EdgeType.FLAT -> Pair(Color(0xFFE0E0E0), "FLAT")
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .background(edgeColor.copy(alpha = 0.2f), RoundedCornerShape(6.dp))
+                                .border(1.dp, edgeColor, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = edgeLabel,
+                                color = edgeColor,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .background(Color(0xCC1A1A1A), RoundedCornerShape(12.dp))
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "⚪ No Telemetry Data",
+                        color = Color(0xFFB0BEC5),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
 
         // 4. Rolling Curve Sparkline (Bottom-Left)
         AnimatedVisibility(
-            visible = isHudVisible,
+            visible = isHudVisible && hasTelemetry,
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .navigationBarsPadding()
