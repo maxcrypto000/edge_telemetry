@@ -164,8 +164,8 @@ fun PlayerScreen(
                     Text(
                         text = if (!hasTelemetry) {
                             "Video Only"
-                        } else if (manualOffsetMs == 250L) {
-                            "Sync: +250ms (Default)"
+                        } else if (manualOffsetMs == 290L) {
+                            "Sync: +290ms (Default)"
                         } else if (manualOffsetMs != 0L) {
                             "Sync: ${if (manualOffsetMs > 0) "+" else ""}${manualOffsetMs}ms"
                         } else {

@@ -41,7 +41,7 @@ object ExportManager {
         session: SessionTelemetry,
         skateSide: SkateSide,
         tareOffset: Float,
-        manualOffsetMs: Long = 0L
+        manualOffsetMs: Long = 290L
     ): File {
         val baseName = session.videoFile.nameWithoutExtension
         val dir = session.videoFile.parentFile ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
@@ -106,7 +106,7 @@ object ExportManager {
         session: SessionTelemetry,
         skateSide: SkateSide,
         tareOffset: Float,
-        manualOffsetMs: Long = 0L,
+        manualOffsetMs: Long = 290L,
         targetFps: Int = 60,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.Main) {
