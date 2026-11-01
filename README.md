@@ -134,6 +134,19 @@ To prevent visual distraction during camera filming:
 - **Subtle Low Battery Warning Banner**: If the skate drops below **$15\%$**, a persistent red banner appears at the top of the viewfinder:
   `🪫 Skate Battery Low (X%) — Recharge Soon`
 
+### 5. Automated Low Voltage Cutoff (LVC) Safeguard
+Discharging miniature Lithium-Polymer pouch cells below $3.0\,\text{V}$ causes permanent chemical degradation (copper dendrite formation, swelling, and capacity collapse). A board drawing $6\text{--}8\,\text{mA}$ will drain an exhausted cell to $0\,\text{V}$ in a matter of hours.
+
+To protect battery longevity without accidental disruptions during intense skating:
+- **Threshold**: Activates when state of charge reaches $\le 10\%$ ($V_{\text{bat}} \le 3.38\,\text{V}$).
+- **10-Second Impact Debounce**: Requires **5 consecutive readings over $\sim 10$ seconds** (sampled every 2 seconds once sub-$10\%$ is detected). Single-sample voltage dips from hard jump landings or blade toe-pick strikes will not trigger a shutdown.
+- **USB Power Bypass**: The safeguard is bypassed if USB power is detected via Nordic hardware register (`NRF_POWER->USBREGSTATUS` / VBUS), allowing charging and bench testing.
+- **Graceful Shutdown Sequence**:
+  1. *Telemetry Integrity*: If actively recording on ice, flushes the RAM page buffer and safely closes `telemetry.bin` to ensure zero data loss.
+  2. *Phone Notification*: Sends `BATT:SHUTDOWN\n` over BLE so the Android app presents an emergency dialogue and finalizes camera capture.
+  3. *Zero-Leakage Sleep*: Disconnects IMU power, sets `pinMode(VBAT_ENABLE, INPUT)` (High-Z), and calls `sd_power_system_off()`, reducing consumption to $\sim 2\,\mu\text{A}$.
+  4. *Wakeup*: The board safely sleeps until connected to USB-C charging or until the user presses the physical RESET button after recharging.
+
 ---
 
 ## 📐 Sensor Fusion & Biomechanical Mathematics
@@ -220,6 +233,7 @@ Communication operates over the **Nordic UART Service (NUS)**:
 | `ACK_CALIBRATE`| Skate $\rightarrow$ Central | `"ACK_CALIBRATE\n"` | Confirms calibration complete & filter re-initialized |
 | `BATT` | Central $\rightarrow$ Skate | `"BATT\n"` | Query current battery voltage and SoC percentage |
 | `BATT:<p>:<v>`| Skate $\rightarrow$ Central | `"BATT:85:4.02\n"` | Pushed every 60s or on query with SoC % and voltage |
+| `BATT:SHUTDOWN`| Skate $\rightarrow$ Central | `"BATT:SHUTDOWN\n"` | Emergency LVC alert: Battery $\le 10\%$, entering deep sleep |
 | `STANDBY` | Central $\rightarrow$ Skate | `"STANDBY\n"` | Shuts down IMU/LEDs and enters System OFF (~2µA) |
 | `DISCONNECT` | Central $\rightarrow$ Skate | `"DISCONNECT\n"` | Explicit peripheral disconnect |
 
@@ -307,6 +321,17 @@ stateDiagram-v2
     
     DUMPING --> CONNECTED : Stream Finished
     CONNECTED --> STANDBY : BLE RX "STANDBY" (sd_power_system_off)
+
+    RECORDING --> EMERGENCY_LVC : Batt <= 10% (5 consecutive hits / 10s)
+    CONNECTED --> EMERGENCY_LVC : Batt <= 10% (5 consecutive hits / 10s)
+    ADVERTISING --> EMERGENCY_LVC : Batt <= 10% (5 consecutive hits / 10s)
+    
+    state EMERGENCY_LVC {
+        [*] --> FlushSaveRecording : Stop & save if logging
+        FlushSaveRecording --> SendShutdownAlert : Send BATT:SHUTDOWN
+        SendShutdownAlert --> CutPowerPeripherals : Power off IMU & LEDs
+    }
+    EMERGENCY_LVC --> STANDBY : sd_power_system_off (~2uA)
 ```
 
 ### 2. Android App Central State Machine
@@ -393,8 +418,10 @@ com.example.edgeit
   - ⚠️ **Reset BLE Adapter**: Cleans and resets local BLE GATT state.
 - **Low Battery Viewfinder Warning**: If the skate battery drops below $15\%$, a subtle warning banner automatically appears at the top of the camera viewfinder (`🪫 Skate Battery Low (X%) — Recharge Soon`).
 - **Dismissable Session Hub Card**: Displays record count after filming, features an `[✕]` dismiss button, and automatically resets on starting a new take.
+- **Maximized Clean Viewfinder**: The camera recording screen is free of obstructing sync pills and labels, giving coaches and skaters an unhindered full-screen view of the ice during takes.
 - **Reviewer Settings Dialog (`⚙️`)**:
   - Foot selection: `Right Skate ⛸️` / `Left Skate ⛸️`.
+  - Edge Deadband Margin: Segmented chips (`±3°`, `±5°`, `±7°`, `±10°`) and fine-tune stepper (`[-1°]`, `[+1°]`) to define the neutral flat blade threshold.
   - Tare 0° Calibration: Sets current video angle to zero with 1 tap.
   - Manual Sync Offset: Stepper buttons (`[-50ms]`, `[-10ms]`, `[+10ms]`, `[+50ms]`, `[0ms]`) plus a direct keyboard text field.
 
@@ -436,19 +463,19 @@ Earlier methods using `MediaMetadataRetriever.OPTION_CLOSEST_SYNC` repeated iden
                              ICE SURFACE
 ```
 
-The system classifies edges according to skate foot orientation with a configurable neutral flat deadband ($\pm 3.0^\circ$):
+The system classifies edges according to skate foot orientation with a user-configurable neutral flat deadband margin ($\pm \theta_{\text{margin}}$, selectable from $\pm 3^\circ$ to $\pm 10^\circ$ in settings):
 
 $$\phi_{\text{net}} = \phi_{\text{raw}} - \phi_{\text{tare}}$$
 
 ### Right Skate Logic
-- $\phi_{\text{net}} > +3.0^\circ \implies$ **INSIDE EDGE** (Lean toward left/inside)
-- $\phi_{\text{net}} < -3.0^\circ \implies$ **OUTSIDE EDGE** (Lean toward right/outside)
-- $-3.0^\circ \le \phi_{\text{net}} \le +3.0^\circ \implies$ **FLAT**
+- $\phi_{\text{net}} > +\theta_{\text{margin}} \implies$ **INSIDE EDGE** (Lean toward left/inside)
+- $\phi_{\text{net}} < -\theta_{\text{margin}} \implies$ **OUTSIDE EDGE** (Lean toward right/outside)
+- $-\theta_{\text{margin}} \le \phi_{\text{net}} \le +\theta_{\text{margin}} \implies$ **FLAT**
 
 ### Left Skate Logic
-- $\phi_{\text{net}} > +3.0^\circ \implies$ **OUTSIDE EDGE** (Lean toward left/outside)
-- $\phi_{\text{net}} < -3.0^\circ \implies$ **INSIDE EDGE** (Lean toward right/inside)
-- $-3.0^\circ \le \phi_{\text{net}} \le +3.0^\circ \implies$ **FLAT**
+- $\phi_{\text{net}} > +\theta_{\text{margin}} \implies$ **OUTSIDE EDGE** (Lean toward left/outside)
+- $\phi_{\text{net}} < -\theta_{\text{margin}} \implies$ **INSIDE EDGE** (Lean toward right/inside)
+- $-\theta_{\text{margin}} \le \phi_{\text{net}} \le +\theta_{\text{margin}} \implies$ **FLAT**
 
 ---
 

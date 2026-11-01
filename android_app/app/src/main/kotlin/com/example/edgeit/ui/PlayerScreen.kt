@@ -74,6 +74,7 @@ fun PlayerScreen(
 
     var skateSide by remember { mutableStateOf(initialSkateSide) }
     var tareOffset by remember { mutableFloatStateOf(0f) }
+    var edgeMarginDeg by remember { mutableFloatStateOf(3f) }
     var manualOffsetMs by remember { mutableLongStateOf(290L) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
@@ -112,7 +113,7 @@ fun PlayerScreen(
     }
     val rawAngle = currentPoint?.angleDeg ?: 0f
     val netAngle = rawAngle - tareOffset
-    val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset)
+    val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset, edgeMarginDeg)
 
     Box(
         modifier = Modifier
@@ -140,7 +141,7 @@ fun PlayerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -148,24 +149,25 @@ fun PlayerScreen(
                 Button(
                     onClick = onClose,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC212121)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.height(32.dp)
                 ) {
-                    Text("← Back", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text("← Back", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
 
-                // Centered Sync Status Chip
+                // Centered Sync Status Chip (Tapping opens settings directly)
                 Box(
                     modifier = Modifier
-                        .background(Color(0xCC212121), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .background(Color(0xCC212121), RoundedCornerShape(10.dp))
+                        .clickable { showSettingsDialog = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
                         text = if (!hasTelemetry) {
                             "Video Only"
                         } else if (manualOffsetMs == 290L) {
-                            "Sync: +290ms (Default)"
+                            "Sync: +290ms"
                         } else if (manualOffsetMs != 0L) {
                             "Sync: ${if (manualOffsetMs > 0) "+" else ""}${manualOffsetMs}ms"
                         } else {
@@ -182,14 +184,13 @@ fun PlayerScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // Settings ⚙️ Button
-                    Button(
+                    IconButton(
                         onClick = { showSettingsDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC212121)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.height(32.dp)
+                        modifier = Modifier
+                            .size(32.dp)
+                            .background(Color(0xCC212121), RoundedCornerShape(8.dp))
                     ) {
-                        Text("⚙️", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text("⚙️", color = Color.White, fontSize = 14.sp)
                     }
 
                     Spacer(modifier = Modifier.width(6.dp))
@@ -198,7 +199,7 @@ fun PlayerScreen(
                     Button(
                         onClick = { showExportDialog = true },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.height(32.dp)
                     ) {
@@ -489,7 +490,82 @@ fun PlayerScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // 2. Tare / Zero Calibration
+                        // 2. Edge Deadband Margin (Flat Zone)
+                        Text("Edge Flat Deadband Margin", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFFB74D))
+                        Text("Angles within ±${edgeMarginDeg.toInt()}° are classified as FLAT", fontSize = 11.sp, color = Color(0xFFAAAAAA))
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Quick-select segmented buttons: ±3°, ±5°, ±7°, ±10°
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF262626), RoundedCornerShape(8.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            listOf(3f, 5f, 7f, 10f).forEach { margin ->
+                                val isSelected = edgeMarginDeg == margin
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .background(
+                                            if (isSelected) Color(0xFFFF9100) else Color.Transparent,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .clickable { edgeMarginDeg = margin }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "±${margin.toInt()}°",
+                                        color = if (isSelected) Color.Black else Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Fine-tune Stepper [-1°] and [+1°]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Button(
+                                onClick = { edgeMarginDeg = (edgeMarginDeg - 1f).coerceAtLeast(1f) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("-1°", fontSize = 11.sp, color = Color.White)
+                            }
+
+                            Text(
+                                text = "Active: ±${edgeMarginDeg.toInt()}°",
+                                color = Color(0xFFFFB74D),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+
+                            Button(
+                                onClick = { edgeMarginDeg = (edgeMarginDeg + 1f).coerceAtMost(25f) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("+1°", fontSize = 11.sp, color = Color.White)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 3. Tare / Zero Calibration
                         Text("Blade Tare / Zero Calibration", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF80CBC4))
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
@@ -626,7 +702,7 @@ fun PlayerScreen(
                         Button(
                             onClick = {
                                 showExportDialog = false
-                                val csv = ExportManager.exportCsv(context, session, skateSide, tareOffset, manualOffsetMs)
+                                val csv = ExportManager.exportCsv(context, session, skateSide, tareOffset, manualOffsetMs, edgeMarginDeg)
                                 ExportManager.shareFile(context, csv, "text/csv", "Share Telemetry CSV")
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E88E5)),
@@ -701,6 +777,7 @@ fun PlayerScreen(
                                             tareOffset = tareOffset,
                                             manualOffsetMs = manualOffsetMs,
                                             targetFps = selectedExportFps,
+                                            edgeMarginDeg = edgeMarginDeg,
                                             onProgress = { p -> exportProgress = p }
                                         )
                                         isExportingVideo = false

@@ -208,9 +208,12 @@ void startAdv(void);
 void connect_callback(uint16_t conn_handle);
 void disconnect_callback(uint16_t conn_handle, uint8_t reason);
 void measureBattery(bool forceSend = false);
+void stopRecording();
+void triggerEmergencyShutdown();
+bool isUsbConnected();
 
 // =============================================================================
-// BATTERY SENSING (Seeed XIAO nRF52840 Sense)
+// BATTERY SENSING & LVC SAFEGUARD (Seeed XIAO nRF52840 Sense)
 // =============================================================================
 #ifndef VBAT_ENABLE
 #define VBAT_ENABLE 14
@@ -223,6 +226,53 @@ void measureBattery(bool forceSend = false);
 uint32_t lastBatteryCheckMs = 0;
 int lastBatteryPct = -1;
 float lastBatteryVolts = 0.0f;
+uint8_t lowBattConsecutiveHits = 0;
+
+bool isUsbConnected() {
+#if defined(NRF52840_XXAA)
+  if (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) {
+    return true;
+  }
+#endif
+  if (Serial) {
+    return true;
+  }
+  return false;
+}
+
+void triggerEmergencyShutdown() {
+  Serial.println(F("\n[CRITICAL BATTERY] Battery <= 10%! Initiating emergency Low Voltage Cutoff (LVC)..."));
+
+  // 1. Safely flush and close active recording file if recording on ice
+  stopRecording();
+
+  // 2. Notify connected phone over BLE
+  if (Bluefruit.connected()) {
+    const char* shutdownMsg = "BATT:SHUTDOWN\n";
+    bleuart.write((const uint8_t*)shutdownMsg, strlen(shutdownMsg));
+    bleuart.flush();
+    delay(100);
+    Bluefruit.disconnect(Bluefruit.connHandle());
+    delay(100);
+  }
+
+  // 3. Power off IMU sensor
+  digitalWrite(PIN_LSM6DS3TR_C_POWER, LOW);
+
+  // 4. Turn off all status LEDs (Active LOW -> HIGH is OFF)
+  digitalWrite(LED_BLUE, HIGH);
+  digitalWrite(LED_RED, HIGH);
+  digitalWrite(LED_GREEN, HIGH);
+
+  // 5. Disable battery divider (High-Z) to eliminate quiescent leakage in sleep
+  pinMode(VBAT_ENABLE, INPUT);
+
+  Serial.println(F("[LVC] Entering System OFF deep sleep (~2uA). Wake via RESET or USB charge."));
+  delay(50);
+
+  // 6. Enter System OFF deep sleep (~2uA)
+  sd_power_system_off();
+}
 
 void measureBattery(bool forceSend) {
   // 1. Enable voltage divider circuit (Active LOW)
@@ -951,12 +1001,36 @@ void loop() {
   // Handle incoming BLE UART commands
   handleBleRx();
 
-  // Periodic battery push every 60 seconds over BLE if connected
-  if (Bluefruit.connected()) {
-    uint32_t now = millis();
-    if (now - lastBatteryCheckMs >= 60000) {
-      lastBatteryCheckMs = now;
-      measureBattery(true);
+  // ---------------------------------------------------------------------------
+  // BATTERY MONITORING & LVC SAFEGUARD (<= 10% Deep Sleep with 5-sample debounce)
+  // ---------------------------------------------------------------------------
+  uint32_t nowMs = millis();
+  // If battery is in warning range (<= 10%), check every 2 seconds for 5-sample (10s) debounce.
+  // Otherwise, check and push every 60 seconds.
+  uint32_t battInterval = (lastBatteryPct >= 0 && lastBatteryPct <= 10) ? 2000 : 60000;
+
+  if (nowMs - lastBatteryCheckMs >= battInterval) {
+    lastBatteryCheckMs = nowMs;
+    measureBattery(Bluefruit.connected());
+
+    // Evaluate Low Voltage Cutoff (LVC) safeguard if NOT connected to USB power
+    if (!isUsbConnected()) {
+      if (lastBatteryPct <= 10) {
+        lowBattConsecutiveHits++;
+        Serial.print(F("[WARN LVC] Battery <= 10% (reading "));
+        Serial.print(lowBattConsecutiveHits);
+        Serial.println(F("/5)..."));
+
+        if (lowBattConsecutiveHits >= 5) {
+          triggerEmergencyShutdown();
+        }
+      } else {
+        // Voltage recovered above 10% (transient impact dip ended), reset debounce
+        lowBattConsecutiveHits = 0;
+      }
+    } else {
+      // Plugged into USB power, reset debounce counter
+      lowBattConsecutiveHits = 0;
     }
   }
 

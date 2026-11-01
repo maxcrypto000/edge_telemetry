@@ -72,6 +72,7 @@ fun MainScreen(
     var showCalibrateDialog by remember { mutableStateOf(false) }
     var isCalibrating by remember { mutableStateOf(false) }
     var showStandbyDialog by remember { mutableStateOf(false) }
+    var showLowBatteryShutdownDialog by remember { mutableStateOf(false) }
     var showTopOverflowMenu by remember { mutableStateOf(false) }
 
     // Session synchronization tracking
@@ -153,6 +154,14 @@ fun MainScreen(
             isCalibrating = false
             showCalibrateDialog = false
             bleManager.addLog("[CALIBRATION] Sensor gyro biases zeroed and filter reset!")
+        }
+
+        bleManager.onEmergencyShutdownReceived = {
+            if (cameraManager.isRecording.value) {
+                bleManager.addLog("[EMERGENCY] Finalizing video recording due to skate low-battery shutdown...")
+                cameraManager.stopRecording()
+            }
+            showLowBatteryShutdownDialog = true
         }
 
         bleManager.onDumpCompleted = { bytes ->
@@ -397,57 +406,6 @@ fun MainScreen(
                                 }
                             )
                         }
-                    }
-                }
-            }
-
-            // Sync Stats & Skate Side Selector (When Connected)
-            AnimatedVisibility(visible = connectionState is BleConnectionState.Connected) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp)
-                        .background(Color(0xCC1A1A1A), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    val isSynced = clockOffset != null
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(if (isSynced) Color(0xFF00E676) else Color(0xFFFF9100), CircleShape)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isSynced) "Synced (${lastRtt ?: 0}ms)" else "Not Synced",
-                            color = if (isSynced) Color(0xFF81C784) else Color(0xFFFFB74D),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-
-                    // Skate Side Toggle
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0xFF333333), RoundedCornerShape(6.dp))
-                            .clickable {
-                                skateSide = if (skateSide == SkateSide.RIGHT) SkateSide.LEFT else SkateSide.RIGHT
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = if (skateSide == SkateSide.RIGHT) "Right Skate ⛸️" else "Left Skate ⛸️",
-                            color = Color(0xFF80D8FF),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
                     }
                 }
             }
@@ -852,6 +810,31 @@ fun MainScreen(
                         Text("Cancel")
                     }
                 }
+            )
+        }
+
+        // 7. Emergency Low Battery Cutoff (LVC) Shutdown Dialog
+        if (showLowBatteryShutdownDialog) {
+            AlertDialog(
+                onDismissRequest = { showLowBatteryShutdownDialog = false },
+                icon = { Text("🪫", fontSize = 28.sp) },
+                title = { Text("Skate Battery Critical (≤10%)", fontWeight = FontWeight.Bold, color = Color(0xFFFF5252)) },
+                text = {
+                    Text(
+                        text = "The skate board has entered Deep Sleep to prevent permanent battery degradation.\n\nYour on-ice recording has been safely finalized and saved.\n\nPlease connect the skate to a USB-C charger to recharge.",
+                        fontSize = 13.sp,
+                        color = Color.White
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { showLowBatteryShutdownDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828))
+                    ) {
+                        Text("Understood", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                },
+                containerColor = Color(0xFF1E1E1E)
             )
         }
     }

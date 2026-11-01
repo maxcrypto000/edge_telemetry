@@ -87,6 +87,7 @@ class BleManager(private val context: Context) {
     // Callbacks for protocol events
     var onAckStartReceived: (() -> Unit)? = null
     var onAckStopReceived: ((recordsCount: Long) -> Unit)? = null
+    var onEmergencyShutdownReceived: (() -> Unit)? = null
 
     // For RTT calculation
     private var pingSendTimeMs: Long = 0
@@ -459,6 +460,14 @@ class BleManager(private val context: Context) {
             text.startsWith("ACK_STANDBY") -> {
                 addLog("[EVENT] Skate entered Deep Sleep (System OFF). Wakes on RESET button.")
                 disconnect()
+            }
+            text.startsWith("BATT:SHUTDOWN") -> {
+                addLog("[EMERGENCY] Skate initiated Low Voltage Cutoff (<=10%) emergency shutdown!")
+                _batteryLevel.value = 0
+                disconnect()
+                CoroutineScope(Dispatchers.Main).launch {
+                    onEmergencyShutdownReceived?.invoke()
+                }
             }
             text.startsWith("BATT:") -> {
                 val payload = text.removePrefix("BATT:").trim()

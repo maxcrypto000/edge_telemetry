@@ -41,7 +41,8 @@ object ExportManager {
         session: SessionTelemetry,
         skateSide: SkateSide,
         tareOffset: Float,
-        manualOffsetMs: Long = 290L
+        manualOffsetMs: Long = 290L,
+        edgeMarginDeg: Float = 3f
     ): File {
         val baseName = session.videoFile.nameWithoutExtension
         val dir = session.videoFile.parentFile ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
@@ -53,7 +54,7 @@ object ExportManager {
             for (pt in session.points) {
                 val adjustedTime = pt.videoRelativeMs + manualOffsetMs
                 val netAngle = pt.angleDeg - tareOffset
-                val edgeType = session.getEdgeType(pt.angleDeg, skateSide, tareOffset)
+                val edgeType = session.getEdgeType(pt.angleDeg, skateSide, tareOffset, edgeMarginDeg)
 
                 val sec = adjustedTime / 1000
                 val ms = abs(adjustedTime % 1000)
@@ -108,6 +109,7 @@ object ExportManager {
         tareOffset: Float,
         manualOffsetMs: Long = 290L,
         targetFps: Int = 60,
+        edgeMarginDeg: Float = 3f,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.Main) {
         val retriever = android.media.MediaMetadataRetriever()
@@ -176,7 +178,7 @@ object ExportManager {
                 val pt = session.getPointAt(currentVideoMs)
                 val rawAngle = pt?.angleDeg ?: 0f
                 val netAngle = rawAngle - tareOffset
-                val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset)
+                val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset, edgeMarginDeg)
 
                 val (edgeColor, edgeLabel) = when (edgeType) {
                     EdgeType.INSIDE -> Pair(Color.parseColor("#00E676"), "INSIDE EDGE")
