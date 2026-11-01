@@ -147,6 +147,25 @@ To protect battery longevity without accidental disruptions during intense skati
   3. *Zero-Leakage Sleep*: Disconnects IMU power, sets `pinMode(VBAT_ENABLE, INPUT)` (High-Z), and calls `sd_power_system_off()`, reducing consumption to $\sim 2\,\mu\text{A}$.
   4. *Wakeup*: The board safely sleeps until connected to USB-C charging or until the user presses the physical RESET button after recharging.
 
+### 6. Power Consumption & Battery Longevity Estimates
+
+| Operating Mode | Subsystems Active | Average Current Draw |
+| :--- | :--- | :--- |
+| **Active 100 Hz Recording** *(On Ice)* | • nRF52 CPU @ 64 MHz running Madgwick fusion<br>• LSM6DS3 IMU @ 104 Hz ($\sim 1.25\,\text{mA}$)<br>• QSPI Flash page writes every 320ms ($\sim 0.06\,\text{mA}$ avg)<br>• BLE background connected / advertising<br>• **Status LED is turned OFF** to conserve energy | **$\sim 6.0\text{ to }6.8\,\text{mA}$**<br>*(Average: **$6.5\,\text{mA}$**)* |
+| **Connected Idle** *(Between takes)* | • nRF52 CPU waiting in loop<br>• IMU active<br>• Solid Blue status LED ($\sim 2.5\,\text{mA}$)<br>• BLE connection maintenance | **$\sim 7.5\text{ to }8.2\,\text{mA}$** |
+| **BLE Telemetry Dump** *(Downloading)* | • High-throughput BLE UART bursts (240B MTU)<br>• Flash sequential reads | **$\sim 9.5\,\text{mA}$**<br>*(Lasts only 1–3s per take; $< 0.01\,\text{mAh}$ total)* |
+| **Standby / Deep Sleep** *(Skate Bag)* | • Nordic System OFF (`sd_power_system_off`)<br>• IMU power rail completely cut via P1.08 ($0\,\mu\text{A}$)<br>• Battery divider set to High-Z ($0\,\mu\text{A}$ leakage)<br>• LEDs OFF | **$\sim 2.0\text{ to }3.0\,\mu\text{A}$**<br>*(**$0.0025\,\text{mA}$**)* |
+
+#### Battery Run-Time by Cell Size (3.7V LiPo)
+
+| Battery Capacity | Physical Size (Approx.) | Active Continuous Skating | Standby Storage (Deep Sleep) |
+| :--- | :--- | :--- | :--- |
+| **50 mAh** | $\sim 12 \times 15 \times 4\,\text{mm}$ (Ultra-compact) | **$\approx 6.5\text{ hours}$** | **$\approx 2.3\text{ years}$** |
+| **100 mAh** | $\sim 15 \times 20 \times 4\,\text{mm}$ (Standard) | **$\approx 13\text{ hours}$** | **$\approx 4.5\text{ years}$** |
+| **200 mAh** | $\sim 20 \times 30 \times 4\,\text{mm}$ (High capacity) | **$\approx 26\text{ hours}$** | **$> 8\text{ years}$** |
+
+> *Estimates assume $85\%$ usable capacity accounting for the 10% Low Voltage Cutoff (LVC) safety buffer. Even accounting for a $15\%\text{--}20\%$ capacity penalty in cold ice rinks ($-3^\circ\text{C}$ to $+4^\circ\text{C}$), a tiny 50 mAh cell comfortably provides $> 5$ hours of active ice training.*
+
 ---
 
 ## 📐 Sensor Fusion & Biomechanical Mathematics
@@ -206,6 +225,26 @@ static_assert(sizeof(TelemetryRecord) == 8, "Struct must be exactly 8 bytes");
 - $32\text{ records} \times 8\text{ bytes} = 256\text{ bytes}$ (exact physical page size of the Puya P25Q16H flash).
 - RAM accumulates 32 records; every $320\text{ ms}$, a single atomic block write transfers the entire page to QSPI Flash in $< 1.2\text{ ms}$.
 - On receiving `STOP`, any remaining fractional records are flushed before the file is safely closed.
+
+### 3. Flash Memory Capacity & Recording Duration
+The Puya P25Q16H provides $2\text{ MB}$ ($2,097,152\text{ bytes}$) of non-volatile storage. After FatFS filesystem formatting overhead (partition tables, root directories, allocation tables), the effective data area for `telemetry.bin` is approximately **$1.95\text{ MB} \approx 2,000,000\text{ bytes}$**.
+
+#### Data Generation Rate
+$$100\text{ samples/sec} \times 8\text{ bytes/sample} = \mathbf{800\text{ bytes / second}} = \mathbf{48\text{ KB / minute}}$$
+
+#### Continuous Uninterrupted Recording Duration
+$$\frac{2,000,000\text{ bytes}}{800\text{ bytes/second}} \approx 2,500\text{ seconds} \approx \mathbf{41.6\text{ minutes}} \quad (\sim 250,000\text{ raw records})$$
+
+#### Real-World Skating Take Sizing & BLE Transfer Speed
+
+| Training Element | Duration | Raw Records | Telemetry Size (`telemetry.bin`) | BLE Transfer Time |
+| :--- | :--- | :--- | :--- | :--- |
+| **Jump Attempt** *(e.g. Axel, Lutz)* | **15 – 30 s** | $1,500\text{ -- }3,000$ | **$12\text{ -- }24\text{ KB}$** | $< 0.5\text{ second}$ |
+| **Spin or Step Sequence** | **1.0 min** | $6,000$ | **$48\text{ KB}$** | $\sim 1.0\text{ second}$ |
+| **Short Program Run-Through** | **2.5 min** | $15,000$ | **$120\text{ KB}$** | $\sim 2.0\text{ seconds}$ |
+| **Full Free Skate Program** | **4.0 min** | $24,000$ | **$192\text{ KB}$** | $\sim 3.0\text{ seconds}$ |
+
+> *Every time the skater starts a new take (`REC`), the firmware automatically clears the flash and starts a fresh `telemetry.bin`, resetting the full 41-minute capacity for each clip.*
 
 ---
 
