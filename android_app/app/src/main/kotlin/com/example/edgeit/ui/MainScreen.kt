@@ -43,6 +43,7 @@ import com.example.edgeit.model.TelemetryParser
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 @Composable
 fun MainScreen(
@@ -58,6 +59,8 @@ fun MainScreen(
     val lastRtt by bleManager.lastRttMs.collectAsState()
     val logs by bleManager.logs.collectAsState()
     val dumpState by bleManager.dumpState.collectAsState()
+    val batteryLevel by bleManager.batteryLevel.collectAsState()
+    val batteryVoltage by bleManager.batteryVoltage.collectAsState()
 
     val isRecording by cameraManager.isRecording.collectAsState()
     val durationSec by cameraManager.recordingDurationSec.collectAsState()
@@ -319,6 +322,50 @@ fun MainScreen(
                             modifier = Modifier.background(Color(0xFF262626))
                         ) {
                             if (connectionState is BleConnectionState.Connected) {
+                                val battLevel = batteryLevel
+                                val battVolt = batteryVoltage
+                                val battColor = when {
+                                    battLevel == null -> Color.Gray
+                                    battLevel >= 50 -> Color(0xFF69F0AE)
+                                    battLevel >= 20 -> Color(0xFFFFD54F)
+                                    else -> Color(0xFFFF5252)
+                                }
+                                val battIcon = when {
+                                    battLevel == null -> "🔋"
+                                    battLevel >= 20 -> "🔋"
+                                    else -> "🪫"
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(battIcon, fontSize = 16.sp)
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column {
+                                                Text(
+                                                    text = if (battLevel != null) "Skate Battery: $battLevel%" else "Skate Battery: Reading...",
+                                                    color = battColor,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                if (battVolt != null) {
+                                                    Text(
+                                                        text = String.format(Locale.US, "%.2f V (LiPo)", battVolt),
+                                                        color = Color(0xFFAAAAAA),
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        bleManager.sendQueryBattery()
+                                    }
+                                )
+                                HorizontalDivider(color = Color(0x33FFFFFF))
+
                                 DropdownMenuItem(
                                     text = { Text("🎯 Calibrate Sensor (Zero Gyro)", color = Color.White, fontSize = 13.sp) },
                                     onClick = {
@@ -402,6 +449,26 @@ fun MainScreen(
                             softWrap = false
                         )
                     }
+                }
+            }
+
+            // Subtle Low Battery Alert (< 15%)
+            AnimatedVisibility(visible = connectionState is BleConnectionState.Connected && (batteryLevel ?: 100) < 15) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .background(Color(0xD9C62828), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "🪫 Skate Battery Low (${batteryLevel ?: 0}%) — Recharge Soon",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 

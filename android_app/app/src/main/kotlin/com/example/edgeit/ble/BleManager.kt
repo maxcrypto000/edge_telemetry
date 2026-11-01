@@ -78,6 +78,12 @@ class BleManager(private val context: Context) {
     private val _lastRttMs = MutableStateFlow<Long?>(null)
     val lastRttMs: StateFlow<Long?> = _lastRttMs.asStateFlow()
 
+    private val _batteryLevel = MutableStateFlow<Int?>(null)
+    val batteryLevel: StateFlow<Int?> = _batteryLevel.asStateFlow()
+
+    private val _batteryVoltage = MutableStateFlow<Float?>(null)
+    val batteryVoltage: StateFlow<Float?> = _batteryVoltage.asStateFlow()
+
     // Callbacks for protocol events
     var onAckStartReceived: (() -> Unit)? = null
     var onAckStopReceived: ((recordsCount: Long) -> Unit)? = null
@@ -242,6 +248,8 @@ class BleManager(private val context: Context) {
         synchronized(this@BleManager) {
             isConnectingOrConnected = false
         }
+        _batteryLevel.value = null
+        _batteryVoltage.value = null
         _connectionState.value = BleConnectionState.Disconnected
         addLog("BLE connection cleared")
     }
@@ -296,12 +304,14 @@ class BleManager(private val context: Context) {
                     _connectionState.value = BleConnectionState.Connected(name, gatt.device.address)
                     addLog("Ready for telemetry commands!")
 
-                    // Auto-sync clock upon connection
+                    // Auto-sync clock upon connection & query battery
                     CoroutineScope(Dispatchers.Main).launch {
                         delay(400)
                         if (_connectionState.value is BleConnectionState.Connected) {
                             addLog("[AUTO-SYNC] Performing initial clock synchronization...")
                             syncClock()
+                            delay(300)
+                            sendQueryBattery()
                         }
                     }
                 } else {
@@ -450,6 +460,19 @@ class BleManager(private val context: Context) {
                 addLog("[EVENT] Skate entered Deep Sleep (System OFF). Wakes on RESET button.")
                 disconnect()
             }
+            text.startsWith("BATT:") -> {
+                val payload = text.removePrefix("BATT:").trim()
+                val parts = payload.split(":")
+                val pct = parts.getOrNull(0)?.toIntOrNull()
+                val volts = parts.getOrNull(1)?.toFloatOrNull()
+                if (pct != null) {
+                    _batteryLevel.value = pct
+                }
+                if (volts != null) {
+                    _batteryVoltage.value = volts
+                }
+                addLog("[BATTERY] Skate battery: ${pct ?: "--"}% (${String.format(Locale.US, "%.2fV", volts ?: 0f)})")
+            }
         }
     }
 
@@ -511,6 +534,10 @@ class BleManager(private val context: Context) {
 
     fun sendStandby() {
         sendCommand("STANDBY")
+    }
+
+    fun sendQueryBattery() {
+        sendCommand("BATT")
     }
 }
 

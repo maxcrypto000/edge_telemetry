@@ -20,6 +20,7 @@
 
 #include <Arduino.h>
 #include <bluefruit.h>
+#include <services/BLEBas.h>
 #include <Wire.h>
 #include <LSM6DS3.h>
 #include <SPI.h>
@@ -200,11 +201,80 @@ MadgwickFilter filter;
 // 4. BLE UART SERVICE & BLUEFRUIT STACK
 // =============================================================================
 BLEUart bleuart;
+BLEBas blebas;
 
 // Forward declarations
 void startAdv(void);
 void connect_callback(uint16_t conn_handle);
 void disconnect_callback(uint16_t conn_handle, uint8_t reason);
+void measureBattery(bool forceSend = false);
+
+// =============================================================================
+// BATTERY SENSING (Seeed XIAO nRF52840 Sense)
+// =============================================================================
+#ifndef VBAT_ENABLE
+#define VBAT_ENABLE 14
+#endif
+
+#ifndef PIN_VBAT
+#define PIN_VBAT 32
+#endif
+
+uint32_t lastBatteryCheckMs = 0;
+int lastBatteryPct = -1;
+float lastBatteryVolts = 0.0f;
+
+void measureBattery(bool forceSend) {
+  // 1. Enable voltage divider circuit (Active LOW)
+  pinMode(VBAT_ENABLE, OUTPUT);
+  digitalWrite(VBAT_ENABLE, LOW);
+
+  // Allow high-impedance 1M divider and internal capacitor to settle
+  delayMicroseconds(100);
+
+  // Set ADC resolution to 12 bits (0..4095)
+  analogReadResolution(12);
+
+  // Discard first conversion to settle SAR ADC sample & hold
+  analogRead(PIN_VBAT);
+
+  // Oversample 8 readings for noise rejection
+  uint32_t adcSum = 0;
+  constexpr int SAMPLES = 8;
+  for (int i = 0; i < SAMPLES; i++) {
+    adcSum += analogRead(PIN_VBAT);
+    delayMicroseconds(20);
+  }
+
+  // 2. Disable divider immediately to eliminate parasitic current drain
+  pinMode(VBAT_ENABLE, INPUT);
+
+  float rawAvg = (float)adcSum / (float)SAMPLES;
+
+  // Calculate voltage at battery terminals:
+  // V_pin = (ADC_raw / 4096.0) * 3.6V
+  // V_bat = V_pin * ((1000k + 510k) / 510k) = V_pin * 2.960784
+  // Factor = (3.6 / 4096.0) * (1510.0 / 510.0) ≈ 0.00260274 V/count
+  float vbat = rawAvg * 0.00260274f;
+
+  // Approximate LiPo state of charge (3.30V empty, 4.18V full)
+  int pct = (int)roundf(((vbat - 3.30f) / (4.18f - 3.30f)) * 100.0f);
+  if (pct > 100) pct = 100;
+  if (pct < 0) pct = 0;
+
+  lastBatteryPct = pct;
+  lastBatteryVolts = vbat;
+
+  // Update BLE standard Battery Service (BAS)
+  blebas.write((uint8_t)pct);
+
+  // If connected and requested, push over Nordic UART Service
+  if (Bluefruit.connected() && forceSend) {
+    char buf[48];
+    int len = snprintf(buf, sizeof(buf), "BATT:%d:%.2f\n", pct, vbat);
+    bleuart.write((const uint8_t*)buf, len);
+  }
+}
 
 // =============================================================================
 // 5. APPLICATION STATE & TIMING
@@ -297,6 +367,7 @@ void printMenu() {
   Serial.println(F(" [r] Record 10s test to QSPI Flash (manual test)"));
   Serial.println(F(" [d] Dump and verify binary data from QSPI Flash"));
   Serial.println(F(" [i] Inspect Flash hardware & filesystem info"));
+  Serial.println(F(" [b] Read battery voltage & percentage"));
   Serial.println(F(" [f] Format QSPI Flash (erases FatFS)"));
   Serial.println(F(" [?] Show this menu"));
   Serial.println(F("=================================================="));
@@ -633,12 +704,23 @@ void processBleCommand(const char* cmd) {
     Serial.print(F("[BLE TX] "));
     Serial.print(rsp);
   }
+  else if (strcasecmp(cmd, "BATT") == 0) {
+    Serial.println(F("[BLE RX] BATT -> Reading battery level"));
+    measureBattery(true);
+    Serial.print(F("[BLE TX] BATT:"));
+    Serial.print(lastBatteryPct);
+    Serial.print(F(":"));
+    Serial.println(lastBatteryVolts, 2);
+  }
   else if (strcasecmp(cmd, "STANDBY") == 0) {
     Serial.println(F("[BLE RX] STANDBY -> Entering System OFF deep sleep (~2uA)"));
     const char* rsp = "ACK_STANDBY\n";
     bleuart.write((const uint8_t*)rsp, strlen(rsp));
     bleuart.flush();
     delay(100);
+
+    // Disable battery divider (High-Z) to eliminate parasitic draw in deep sleep
+    pinMode(VBAT_ENABLE, INPUT);
 
     // Power off IMU
     digitalWrite(PIN_LSM6DS3TR_C_POWER, LOW);
@@ -699,6 +781,7 @@ void startAdv(void) {
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addTxPower();
   Bluefruit.Advertising.addService(bleuart);
+  Bluefruit.Advertising.addService(blebas);
   Bluefruit.ScanResponse.addName();
 
   Bluefruit.Advertising.restartOnDisconnect(true);
@@ -717,6 +800,9 @@ void connect_callback(uint16_t conn_handle) {
   Serial.print(F("\n[BLE] Connected to peer: "));
   Serial.println(central_name[0] ? central_name : "Unknown Central");
   Serial.print(F("Command > "));
+
+  // Reset battery check timer on connect
+  lastBatteryCheckMs = millis();
 }
 
 void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
@@ -838,6 +924,12 @@ void setup() {
   // Initialize Nordic UART Service (NUS)
   bleuart.begin();
 
+  // Initialize Battery Service (BAS)
+  blebas.begin();
+
+  // Initial battery measurement (disables divider after reading)
+  measureBattery(false);
+
   // Start advertising
   startAdv();
   Serial.println(F("OK!"));
@@ -858,6 +950,15 @@ void loop() {
 
   // Handle incoming BLE UART commands
   handleBleRx();
+
+  // Periodic battery push every 60 seconds over BLE if connected
+  if (Bluefruit.connected()) {
+    uint32_t now = millis();
+    if (now - lastBatteryCheckMs >= 60000) {
+      lastBatteryCheckMs = now;
+      measureBattery(true);
+    }
+  }
 
   // Check for incoming USB Serial CLI commands
   if (Serial.available()) {
@@ -913,6 +1014,17 @@ void loop() {
           if (currentState == STATE_IDLE) {
             inspectFlash();
           }
+          break;
+
+        case 'b':
+        case 'B':
+          measureBattery(false);
+          Serial.print(F("[BATTERY] Voltage: "));
+          Serial.print(lastBatteryVolts, 2);
+          Serial.print(F(" V | Level: "));
+          Serial.print(lastBatteryPct);
+          Serial.println(F("%"));
+          Serial.print(F("Command > "));
           break;
 
         case 'f':

@@ -9,14 +9,15 @@ The system pairs a hardware sensor node attached directly to the skate blade (**
 ## 📑 Table of Contents
 1. [System Overview & Architecture](#-system-overview--architecture)
 2. [Hardware Platform & Specifications](#-hardware-platform--specifications)
-3. [Sensor Fusion & Biomechanical Mathematics](#-sensor-fusion--biomechanical-mathematics)
-4. [Binary Storage & Flash Architecture](#-binary-storage--flash-architecture)
-5. [BLE Protocol & Synchronization Pipeline](#-ble-protocol--synchronization-pipeline)
-6. [State Machines & System Workflows](#-state-machines--system-workflows)
-7. [Android Application Architecture](#-android-application-architecture)
-8. [Video Rendering & Hardware Export Engine](#-video-rendering--hardware-export-engine)
-9. [Edge Angle Classification & Biomechanics](#-edge-angle-classification--biomechanics)
-10. [Setup, Flashing & Installation](#-setup-flashing--installation)
+3. [Skate Battery Monitoring Architecture](#-skate-battery-monitoring-architecture)
+4. [Sensor Fusion & Biomechanical Mathematics](#-sensor-fusion--biomechanical-mathematics)
+5. [Binary Storage & Flash Architecture](#-binary-storage--flash-architecture)
+6. [BLE Protocol & Synchronization Pipeline](#-ble-protocol--synchronization-pipeline)
+7. [State Machines & System Workflows](#-state-machines--system-workflows)
+8. [Android Application Architecture](#-android-application-architecture)
+9. [Video Rendering & Hardware Export Engine](#-video-rendering--hardware-export-engine)
+10. [Edge Angle Classification & Biomechanics](#-edge-angle-classification--biomechanics)
+11. [Setup, Flashing & Installation](#-setup-flashing--installation)
 
 ---
 
@@ -73,6 +74,65 @@ In figure skating, blade edge quality determines turn execution (brackets, count
 | **Sampling Rate** | 100 Hz ($10.0\text{ ms}$) | High-precision non-blocking polling timer loop |
 | **Form Factor** | XIAO Micro ($21 \times 17.5\text{ mm}$) | Ultra-compact, mounted on skate heel or stanchion |
 | **Power Consumption** | Active: $\sim 6\text{ mA}$; Standby: $\sim 2\,\mu\text{A}$ | Nordic System OFF deep sleep with button wakeup |
+| **Battery Sensing** | Active-Low Switched Divider | $1\,\text{M}\Omega / 510\,\text{k}\Omega$ network, 12-bit SAR ADC, zero standby leakage |
+
+---
+
+## 🔋 Skate Battery Monitoring Architecture
+
+Monitoring the state-of-charge of a skate-mounted node without introducing parasitic drain or polluting the high-speed camera viewfinder is critical for reliable on-ice training sessions.
+
+### 1. Hardware Sensing Circuit & Zero Standby Drain
+The Seeed Studio XIAO nRF52840 Sense includes an integrated battery voltage divider connected to pin `PIN_VBAT` (`P0.31` / `AIN7`) and controlled by `VBAT_ENABLE` (`P0.14`).
+
+- **High-Side Resistor ($R_1$)**: $1000\,\text{k}\Omega$ ($1\,\text{M}\Omega$) connected between battery positive ($V_{\text{bat}}$) and `PIN_VBAT`.
+- **Low-Side Resistor ($R_2$)**: $510\,\text{k}\Omega$ connected between `PIN_VBAT` and ground through an N-channel FET switch.
+- **Parasitic Drain Protection**: In typical resistor divider circuits, a continuous current of $\frac{4.2\,\text{V}}{1.51\,\text{M}\Omega} \approx 2.8\,\mu\text{A}$ permanently drains small 30–100 mAh LiPo cells even when the board is powered down. To achieve true ultra-low power standby:
+  - During reading: The firmware pulls `VBAT_ENABLE` **LOW** (output mode) to switch on the ground path.
+  - After reading & in System OFF deep sleep: `VBAT_ENABLE` is configured as **High-Z `INPUT`**, completely disconnecting the divider from ground and eliminating quiescent leakage current.
+
+### 2. ADC Calibration & LiPo State-of-Charge Mathematics
+The nRF52840 Successive Approximation Register (SAR) ADC is configured for:
+- Resolution: $12\text{-bit}$ ($2^{12} = 4096\text{ quantization levels}$, values $0\text{--}4095$).
+- Internal Reference: $0.6\,\text{V}$ with an input gain of $1/6$, yielding a full-scale range of $0.6\,\text{V} \times 6 = 3.6\,\text{V}$.
+
+The voltage at the analog pin $V_{\text{pin}}$ is:
+$$V_{\text{pin}} = \frac{\text{ADC}_{\text{raw}} \times 3.6\,\text{V}}{4096}$$
+
+Applying the hardware voltage divider inverse transfer function:
+$$V_{\text{bat}} = V_{\text{pin}} \times \left( \frac{R_1 + R_2}{R_2} \right) = V_{\text{pin}} \times \left( \frac{1000\,\text{k}\Omega + 510\,\text{k}\Omega}{510\,\text{k}\Omega} \right) \approx V_{\text{pin}} \times 2.960784$$
+
+Combining both terms into a single multiplier:
+$$V_{\text{bat}} = \text{ADC}_{\text{raw}} \times \left( \frac{3.6 \times 1510}{4096 \times 510} \right) \approx \text{ADC}_{\text{raw}} \times 0.00260274\,\text{V}$$
+
+#### Noise Mitigation & Settling Time
+Because the divider source impedance is high ($\sim 337\,\text{k}\Omega$), the internal sample-and-hold capacitor requires settling time:
+1. `pinMode(VBAT_ENABLE, OUTPUT); digitalWrite(VBAT_ENABLE, LOW);`
+2. `delayMicroseconds(100);` (allows RC network stabilization).
+3. The first dummy SAR conversion is discarded.
+4. An 8-sample oversampling burst is averaged: $\text{ADC}_{\text{raw}} = \frac{1}{8} \sum_{i=1}^8 \text{sample}_i$.
+
+#### State-of-Charge (SoC) Percentage
+Single-cell Lithium-Polymer (LiPo) voltage maps from nominal full charge ($4.18\,\text{V}$) to safe cutoff ($3.30\,\text{V}$):
+$$\text{Percentage} = \text{clamp}\left( \frac{V_{\text{bat}} - 3.30\,\text{V}}{4.18\,\text{V} - 3.30\,\text{V}} \times 100, \; 0, \; 100 \right)$$
+
+### 3. Dual-Protocol Delivery & Non-Blocking Updates
+Battery telemetry is distributed over two complementary Bluetooth channels:
+1. **Standard BLE Battery Service (`0x180F` / `BLEBas`)**: Maintains OS-level compatibility via `blebas.write(pct)` and GATT notifications.
+2. **Nordic UART Service Stream (`BATT:<pct>:<volts>\n`)**: Transmits both percentage and millivolt-precision floating point voltage (e.g. `BATT:85:4.02\n`).
+
+- **Push Timing**: The skate peripheral pushes a battery packet every **60 seconds** while connected, and immediately upon initial BLE handshake. Central querying is also supported via `"BATT\n"`.
+- **Zero Polling Overhead**: The Android app does not poll or wake up the CPU; it passively receives the packet into a Kotlin Coroutines `StateFlow<Int?>` and `StateFlow<Float?>`.
+
+### 4. UI Visualization & Clean Viewfinder Philosophy
+To prevent visual distraction during camera filming:
+- **`⋮` Overflow Menu**: Battery status is visible at the very top of the overflow menu with real-time color coding:
+  - 🟢 **Green ($\ge 50\%$)**: Healthy battery.
+  - 🟡 **Amber ($20\%\text{--}49\%$)**: Moderate battery.
+  - 🔴 **Red ($< 20\%$)**: Depleted battery.
+  - Displays percentage and terminal voltage (e.g. `🔋 Skate Battery: 85% (4.02 V LiPo)`). Tapping it sends an immediate query for a fresh reading.
+- **Subtle Low Battery Warning Banner**: If the skate drops below **$15\%$**, a persistent red banner appears at the top of the viewfinder:
+  `🪫 Skate Battery Low (X%) — Recharge Soon`
 
 ---
 
@@ -158,6 +218,8 @@ Communication operates over the **Nordic UART Service (NUS)**:
 | `DUMP_DONE` | Skate $\rightarrow$ Central | `"\nDUMP_DONE\n"` | Signals end of binary transmission |
 | `CALIBRATE` | Central $\rightarrow$ Skate | `"CALIBRATE\n"` | Runs 200-sample static gyro calibration on ice |
 | `ACK_CALIBRATE`| Skate $\rightarrow$ Central | `"ACK_CALIBRATE\n"` | Confirms calibration complete & filter re-initialized |
+| `BATT` | Central $\rightarrow$ Skate | `"BATT\n"` | Query current battery voltage and SoC percentage |
+| `BATT:<p>:<v>`| Skate $\rightarrow$ Central | `"BATT:85:4.02\n"` | Pushed every 60s or on query with SoC % and voltage |
 | `STANDBY` | Central $\rightarrow$ Skate | `"STANDBY\n"` | Shuts down IMU/LEDs and enters System OFF (~2µA) |
 | `DISCONNECT` | Central $\rightarrow$ Skate | `"DISCONNECT\n"` | Explicit peripheral disconnect |
 
@@ -323,11 +385,13 @@ com.example.edgeit
 - **Session Gallery (`🖼️`)**: Located directly to the left of the `REC` button. Opens a dedicated fullscreen gallery listing all past skate videos with date, duration, file size, and synchronization badges (`🟢 Telemetry Synced` vs dimmed `⚪ No Telemetry Data`), with instant playback and session deletion.
 - **Seamless Screen Rotation**: Configured with `configChanges` to adapt fluidly between portrait and landscape without restarting the Activity, freezing CameraX, or dropping the BLE telemetry connection.
 - **+290ms Default Sync**: Preloads `+290ms` sync offset on video playback to compensate for figure skating camera ISP buffer latency, with full manual override in Settings (`⚙️`).
-- **Top Overflow Menu (`⋮`)**: Houses high-impact actions without cluttering the screen:
+- **Top Overflow Menu (`⋮`)**: Houses device management actions and health telemetry without cluttering the viewfinder:
+  - 🔋 **Skate Battery Status**: Positioned at the very top of the menu with color coding (Green $\ge 50\%$, Amber $20\text{--}49\%$, Red $< 20\%$). Displays percentage and LiPo voltage (e.g. `85% (4.02V)`). Refreshes automatically every 60s, or on-demand when tapped.
   - 🎯 **Calibrate Sensor (Zero Gyro)**: Instructs the skater to hold still, runs static gyro zeroing on ice.
-  - 🌙 **Sleep Skate (Standby)**: Sends the board into Nordic System OFF deep sleep ($\sim 2\,\mu\text{A}$).
+  - 🌙 **Sleep Skate (Standby)**: Sends the board into Nordic System OFF deep sleep ($\sim 2\,\mu\text{A}$) with zero divider leakage.
   - ↻ **Force Re-sync Clock**: Refreshes RTT and clock offset.
   - ⚠️ **Reset BLE Adapter**: Cleans and resets local BLE GATT state.
+- **Low Battery Viewfinder Warning**: If the skate battery drops below $15\%$, a subtle warning banner automatically appears at the top of the camera viewfinder (`🪫 Skate Battery Low (X%) — Recharge Soon`).
 - **Dismissable Session Hub Card**: Displays record count after filming, features an `[✕]` dismiss button, and automatically resets on starting a new take.
 - **Reviewer Settings Dialog (`⚙️`)**:
   - Foot selection: `Right Skate ⛸️` / `Left Skate ⛸️`.
