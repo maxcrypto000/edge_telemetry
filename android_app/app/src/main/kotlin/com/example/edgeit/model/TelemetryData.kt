@@ -23,6 +23,12 @@ data class TelemetryPoint(
     val angleDeg: Float
 )
 
+data class FlatInterval(
+    val startVideoMs: Long,
+    val endVideoMs: Long,
+    val durationMs: Long
+)
+
 data class SessionTelemetry(
     val videoFile: File,
     val binFile: File,
@@ -30,10 +36,10 @@ data class SessionTelemetry(
     val clockOffsetMs: Long,
     val points: List<TelemetryPoint>
 ) {
-    fun getPointAt(currentVideoMs: Long): TelemetryPoint? {
-        if (points.isEmpty()) return null
-        if (currentVideoMs <= points.first().videoRelativeMs) return points.first()
-        if (currentVideoMs >= points.last().videoRelativeMs) return points.last()
+    fun getPointIndexAt(currentVideoMs: Long): Int {
+        if (points.isEmpty()) return -1
+        if (currentVideoMs <= points.first().videoRelativeMs) return 0
+        if (currentVideoMs >= points.last().videoRelativeMs) return points.size - 1
 
         var low = 0
         var high = points.size - 1
@@ -45,14 +51,95 @@ data class SessionTelemetry(
             when {
                 midVal < currentVideoMs -> low = mid + 1
                 midVal > currentVideoMs -> high = mid - 1
-                else -> return points[mid]
+                else -> return mid
             }
         }
 
-        // Return closest between high and low
         val p1 = points[high.coerceAtLeast(0)]
         val p2 = points[low.coerceAtMost(points.size - 1)]
-        return if (Math.abs(p1.videoRelativeMs - currentVideoMs) <= Math.abs(p2.videoRelativeMs - currentVideoMs)) p1 else p2
+        return if (Math.abs(p1.videoRelativeMs - currentVideoMs) <= Math.abs(p2.videoRelativeMs - currentVideoMs)) {
+            high.coerceAtLeast(0)
+        } else {
+            low.coerceAtMost(points.size - 1)
+        }
+    }
+
+    fun getPointAt(currentVideoMs: Long): TelemetryPoint? {
+        val idx = getPointIndexAt(currentVideoMs)
+        return if (idx in points.indices) points[idx] else null
+    }
+
+    fun computeFlatIntervals(
+        tareOffsetDeg: Float = 0f,
+        flatThresholdDeg: Float = 10f,
+        minDurationMs: Long = 20L
+    ): List<FlatInterval> {
+        if (points.isEmpty()) return emptyList()
+        val intervals = ArrayList<FlatInterval>()
+        var inFlat = false
+        var startMs = 0L
+        var lastFlatMs = 0L
+
+        for (pt in points) {
+            val isFlat = Math.abs(pt.angleDeg - tareOffsetDeg) <= flatThresholdDeg
+            if (isFlat) {
+                if (!inFlat) {
+                    inFlat = true
+                    startMs = pt.videoRelativeMs
+                }
+                lastFlatMs = pt.videoRelativeMs
+            } else {
+                if (inFlat) {
+                    inFlat = false
+                    val duration = lastFlatMs - startMs
+                    if (duration >= minDurationMs) {
+                        intervals.add(FlatInterval(startMs, lastFlatMs, duration))
+                    }
+                }
+            }
+        }
+        if (inFlat) {
+            val duration = lastFlatMs - startMs
+            if (duration >= minDurationMs) {
+                intervals.add(FlatInterval(startMs, lastFlatMs, duration))
+            }
+        }
+        return intervals
+    }
+
+    fun getFlatTimeAt(
+        currentVideoMs: Long,
+        intervals: List<FlatInterval>,
+        tareOffsetDeg: Float = 0f,
+        flatThresholdDeg: Float = 10f,
+        minDurationMs: Long = 20L
+    ): Long? {
+        val idx = getPointIndexAt(currentVideoMs)
+        if (idx !in points.indices) return null
+
+        val currentPt = points[idx]
+        val isCurrentFlat = Math.abs(currentPt.angleDeg - tareOffsetDeg) <= flatThresholdDeg
+
+        if (isCurrentFlat) {
+            // Find streak start
+            var streakStartMs = currentPt.videoRelativeMs
+            var i = idx
+            while (i >= 0 && Math.abs(points[i].angleDeg - tareOffsetDeg) <= flatThresholdDeg) {
+                streakStartMs = points[i].videoRelativeMs
+                i--
+            }
+            val elapsedMs = (currentVideoMs - streakStartMs).coerceAtLeast(0L)
+            if (elapsedMs >= minDurationMs) {
+                return elapsedMs
+            }
+            // Before reaching minDurationMs, show the prior completed transition if any
+            val prior = intervals.lastOrNull { it.endVideoMs < streakStartMs }
+            return prior?.durationMs
+        } else {
+            // On edge: latch to the most recent completed flat interval
+            val lastCompleted = intervals.lastOrNull { it.endVideoMs <= currentVideoMs }
+            return lastCompleted?.durationMs
+        }
     }
 
     fun getEdgeType(

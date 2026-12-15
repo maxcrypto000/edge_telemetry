@@ -75,6 +75,7 @@ fun PlayerScreen(
     var skateSide by remember { mutableStateOf(initialSkateSide) }
     var tareOffset by remember { mutableFloatStateOf(0f) }
     var edgeMarginDeg by remember { mutableFloatStateOf(3f) }
+    var minFlatDurationMs by remember { mutableLongStateOf(20L) }
     var manualOffsetMs by remember { mutableLongStateOf(290L) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
@@ -85,6 +86,11 @@ fun PlayerScreen(
     var selectedExportFps by remember { mutableIntStateOf(60) }
     var isExportingVideo by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
+
+    // Precompute completed flat intervals for transition duration tracking
+    val flatIntervals = remember(session, tareOffset, edgeMarginDeg, minFlatDurationMs) {
+        session.computeFlatIntervals(tareOffset, edgeMarginDeg, minFlatDurationMs)
+    }
 
     // Real-time 60Hz polling loop of player position
     LaunchedEffect(exoPlayer) {
@@ -114,6 +120,9 @@ fun PlayerScreen(
     val rawAngle = currentPoint?.angleDeg ?: 0f
     val netAngle = rawAngle - tareOffset
     val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset, edgeMarginDeg)
+    val currentFlatTimeMs = remember(adjustedVideoMs, flatIntervals, tareOffset, edgeMarginDeg, minFlatDurationMs) {
+        session.getFlatTimeAt(adjustedVideoMs, flatIntervals, tareOffset, edgeMarginDeg, minFlatDurationMs)
+    }
 
     Box(
         modifier = Modifier
@@ -250,6 +259,20 @@ fun PlayerScreen(
                         )
 
                         Spacer(modifier = Modifier.height(2.dp))
+
+                        // Flat Transition Duration (under angle)
+                        val flatText = if (currentFlatTimeMs != null) "Flat: ${currentFlatTimeMs} ms" else "Flat: -- ms"
+                        Text(
+                            text = flatText,
+                            color = Color(0xFFB0BEC5),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+
+                        Spacer(modifier = Modifier.height(3.dp))
 
                         // Edge Classification Badge
                         val (edgeColor, edgeLabel) = when (edgeType) {
@@ -565,7 +588,82 @@ fun PlayerScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // 3. Tare / Zero Calibration
+                        // 3. Minimum Flat Duration Filter (Noise Rejection)
+                        Text("Minimum Flat Duration Filter", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64B5F6))
+                        Text("Flat intervals shorter than ${minFlatDurationMs}ms are ignored as chatter", fontSize = 11.sp, color = Color(0xFFAAAAAA))
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Quick-select chips: 10ms, 20ms, 50ms, 100ms
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF262626), RoundedCornerShape(8.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            listOf(10L, 20L, 50L, 100L).forEach { duration ->
+                                val isSelected = minFlatDurationMs == duration
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .background(
+                                            if (isSelected) Color(0xFF1E88E5) else Color.Transparent,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .clickable { minFlatDurationMs = duration }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "${duration}ms",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Fine-tune Steppers [-10ms] and [+10ms]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Button(
+                                onClick = { minFlatDurationMs = (minFlatDurationMs - 10L).coerceAtLeast(0L) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("-10ms", fontSize = 11.sp, color = Color.White)
+                            }
+
+                            Text(
+                                text = "Active: ${minFlatDurationMs} ms",
+                                color = Color(0xFF64B5F6),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+
+                            Button(
+                                onClick = { minFlatDurationMs = (minFlatDurationMs + 10L).coerceAtMost(500L) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("+10ms", fontSize = 11.sp, color = Color.White)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // 4. Tare / Zero Calibration
                         Text("Blade Tare / Zero Calibration", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF80CBC4))
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
@@ -606,7 +704,7 @@ fun PlayerScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // 3. Manual Telemetry Sync Offset
+                        // 5. Manual Telemetry Sync Offset
                         Text("Manual Telemetry Sync Offset", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFFD54F))
                         Text(
                             "Fine-tune blade touchdown or turn reversals with video frames",
@@ -778,6 +876,7 @@ fun PlayerScreen(
                                             manualOffsetMs = manualOffsetMs,
                                             targetFps = selectedExportFps,
                                             edgeMarginDeg = edgeMarginDeg,
+                                            minFlatDurationMs = minFlatDurationMs,
                                             onProgress = { p -> exportProgress = p }
                                         )
                                         isExportingVideo = false

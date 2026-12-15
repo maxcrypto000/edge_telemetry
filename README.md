@@ -516,6 +516,16 @@ $$\phi_{\text{net}} = \phi_{\text{raw}} - \phi_{\text{tare}}$$
 - $\phi_{\text{net}} < -\theta_{\text{margin}} \implies$ **INSIDE EDGE** (Lean toward right/inside)
 - $-\theta_{\text{margin}} \le \phi_{\text{net}} \le +\theta_{\text{margin}} \implies$ **FLAT**
 
+### Flat Transition Duration ("Flat Time")
+In figure skating, edge quality and technical scores (GOE) depend heavily on edge transitions (e.g. rockers, counters, brackets, three-turns, slalom). A prolonged or hesitant transition results in an undesirable flat glide where momentum, flow, and turn sharpness are lost.
+
+`edge-it` automatically tracks and displays the transition duration in milliseconds:
+- **Live Counter during Flat:** While rolling through the neutral flat zone ($|\phi_{\text{net}}| \le \theta_{\text{margin}}$), the display counts up in real time (`Flat: 40 ms` $\to$ `Flat: 80 ms` $\to$ `Flat: 140 ms`).
+- **Latched Freeze on Edge:** As soon as an edge is engaged, the counter latches and displays the completed transition time (`Flat: 140 ms`) until the next flat transition occurs.
+- **Noise Rejection Filter:** Configurable threshold (default `20 ms`, adjustable to `10 ms`, `20 ms`, `50 ms`, `100 ms`) rejects single-sample ice chatter and transient vibrations.
+- **Bidirectional Video Scrubbing:** Frame-accurate lookup that immediately updates when scrubbing forwards or backwards.
+- **Burned-In Video Export:** Fully integrated into the Media3 Transformer video exporter so coaches and athletes can share MP4 clips with the exact flat time visible on screen.
+
 ---
 
 ## 🛠️ Setup, Flashing & Installation

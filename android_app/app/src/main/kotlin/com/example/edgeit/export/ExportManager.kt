@@ -110,6 +110,7 @@ object ExportManager {
         manualOffsetMs: Long = 290L,
         targetFps: Int = 60,
         edgeMarginDeg: Float = 3f,
+        minFlatDurationMs: Long = 20L,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.Main) {
         val retriever = android.media.MediaMetadataRetriever()
@@ -129,6 +130,9 @@ object ExportManager {
         val outFile = File(dir, "${baseName}_hud_${targetFps}fps.mp4")
         if (outFile.exists()) outFile.delete()
 
+        // Precompute flat intervals for transition duration tracking
+        val flatIntervals = session.computeFlatIntervals(tareOffset, edgeMarginDeg, minFlatDurationMs)
+
         // Persistent bitmap and canvas for drawing overlay
         val overlayBitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(overlayBitmap)
@@ -136,9 +140,16 @@ object ExportManager {
         // Drawing Paints
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 34f
+            textSize = 32f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setShadowLayer(4f, 2f, 2f, Color.BLACK)
+        }
+
+        val flatTimePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#B0BEC5")
+            textSize = 18f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
         }
 
         val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -179,6 +190,7 @@ object ExportManager {
                 val rawAngle = pt?.angleDeg ?: 0f
                 val netAngle = rawAngle - tareOffset
                 val edgeType = session.getEdgeType(rawAngle, skateSide, tareOffset, edgeMarginDeg)
+                val flatTimeMs = session.getFlatTimeAt(currentVideoMs, flatIntervals, tareOffset, edgeMarginDeg, minFlatDurationMs)
 
                 val (edgeColor, edgeLabel) = when (edgeType) {
                     EdgeType.INSIDE -> Pair(Color.parseColor("#00E676"), "INSIDE EDGE")
@@ -188,7 +200,7 @@ object ExportManager {
 
                 // Sports HUD Card (Top-Right)
                 val cardW = 280f
-                val cardH = 200f
+                val cardH = 210f
                 val cardX = outWidth - cardW - 30f
                 val cardY = 50f
                 val cardRect = RectF(cardX, cardY, cardX + cardW, cardY + cardH)
@@ -198,7 +210,7 @@ object ExportManager {
 
                 // Blade Gauge
                 val gaugeCenterX = cardX + cardW / 2f
-                val iceY = cardY + 95f
+                val iceY = cardY + 85f
 
                 // Ice line
                 canvas.drawLine(gaugeCenterX - 75f, iceY, gaugeCenterX + 75f, iceY, icePaint)
@@ -211,12 +223,12 @@ object ExportManager {
                 bladePaint.color = edgeColor
                 bladePaint.strokeWidth = 10f
                 // Stanchion
-                canvas.drawLine(gaugeCenterX, iceY, gaugeCenterX, iceY - 60f, bladePaint)
+                canvas.drawLine(gaugeCenterX, iceY, gaugeCenterX, iceY - 55f, bladePaint)
                 // Hollow
                 canvas.drawCircle(gaugeCenterX, iceY, 5f, bladePaint)
                 // Plate
                 bladePaint.strokeWidth = 6f
-                canvas.drawLine(gaugeCenterX - 25f, iceY - 60f, gaugeCenterX + 25f, iceY - 60f, bladePaint)
+                canvas.drawLine(gaugeCenterX - 25f, iceY - 55f, gaugeCenterX + 25f, iceY - 55f, bladePaint)
 
                 canvas.restore()
 
@@ -224,16 +236,20 @@ object ExportManager {
                 val angleSign = if (netAngle > 0) "+" else ""
                 val angleText = String.format(Locale.US, "%s%.1f°", angleSign, netAngle)
                 textPaint.color = Color.WHITE
-                textPaint.textSize = 34f
                 val textW = textPaint.measureText(angleText)
-                canvas.drawText(angleText, gaugeCenterX - textW / 2f, cardY + 145f, textPaint)
+                canvas.drawText(angleText, gaugeCenterX - textW / 2f, cardY + 128f, textPaint)
+
+                // Flat Transition Duration (under angle)
+                val flatText = if (flatTimeMs != null) "Flat: ${flatTimeMs} ms" else "Flat: -- ms"
+                val flatW = flatTimePaint.measureText(flatText)
+                canvas.drawText(flatText, gaugeCenterX - flatW / 2f, cardY + 152f, flatTimePaint)
 
                 // Edge Badge
                 badgePaint.color = edgeColor
                 val badgeW = 160f
-                val badgeH = 34f
+                val badgeH = 30f
                 val badgeX = gaugeCenterX - badgeW / 2f
-                val badgeY = cardY + 155f
+                val badgeY = cardY + 165f
                 val badgeRect = RectF(badgeX, badgeY, badgeX + badgeW, badgeY + badgeH)
                 badgePaint.alpha = 50
                 canvas.drawRoundRect(badgeRect, 8f, 8f, badgePaint)
@@ -244,12 +260,12 @@ object ExportManager {
                 badgePaint.style = Paint.Style.FILL
 
                 val labelPaint = Paint(textPaint).apply {
-                    textSize = 20f
+                    textSize = 19f
                     color = edgeColor
                     setShadowLayer(0f, 0f, 0f, 0)
                 }
                 val labelW = labelPaint.measureText(edgeLabel)
-                canvas.drawText(edgeLabel, gaugeCenterX - labelW / 2f, badgeY + 24f, labelPaint)
+                canvas.drawText(edgeLabel, gaugeCenterX - labelW / 2f, badgeY + 22f, labelPaint)
 
                 // Skate Side indicator (Top-Left badge)
                 val skateLabel = if (skateSide == SkateSide.RIGHT) "RIGHT SKATE" else "LEFT SKATE"
